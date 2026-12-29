@@ -1,5 +1,6 @@
 import type {
   ToTarget,
+  TuituiApiResponse,
   TuituiEventBody,
   TuituiInteractiveCallbackMessage,
   TuituiMessageData
@@ -96,6 +97,56 @@ function parseFirstToken(text: string): { token: string; rest: string } {
 function formatError(err: unknown, secrets: readonly string[]): string {
   const raw = err instanceof Error ? err.message || err.name : String(err)
   return truncateText(redactSecrets(raw, secrets), 300, 'head').text
+}
+
+type DispatchEmojiOutcome = 'pending' | 'done' | 'cancelled'
+
+function extractMessageIdFromRecord(rec: Record<string, unknown>): string | undefined {
+  if (typeof rec.msgid === 'string' && rec.msgid.trim()) {
+    return rec.msgid.trim()
+  }
+  if (Array.isArray(rec.msgids)) {
+    for (const item of rec.msgids) {
+      if (isRecord(item) && typeof item.msgid === 'string' && item.msgid.trim()) {
+        return item.msgid.trim()
+      }
+    }
+  }
+  return undefined
+}
+
+function extractMessageId(resp: unknown): string | undefined {
+  if (!isRecord(resp)) return undefined
+  const direct = extractMessageIdFromRecord(resp)
+  if (direct) return direct
+  if (isRecord(resp.data)) {
+    return extractMessageIdFromRecord(resp.data)
+  }
+  return undefined
+}
+
+function selectEffectiveGroupWatermark(
+  memWatermark: GroupContextWatermark | undefined,
+  persistedWatermark: GroupContextWatermark | undefined,
+  annotated: readonly { msgid?: string; tsMs?: number }[]
+): GroupContextWatermark | undefined {
+  if (!memWatermark) return persistedWatermark
+  if (!persistedWatermark) return memWatermark
+
+  const memTs = memWatermark.lastTimestampMs ?? 0
+  const persistedTs = persistedWatermark.lastTimestampMs ?? 0
+  if (persistedTs > memTs) return persistedWatermark
+  if (memTs > persistedTs) return memWatermark
+
+  // Equal timestamps: if both message IDs appear in the fetched history window, pick the later one.
+  if (memWatermark.lastMsgId && persistedWatermark.lastMsgId) {
+    const memIdx = annotated.findIndex((a) => a.msgid === memWatermark.lastMsgId)
+    const persistedIdx = annotated.findIndex((a) => a.msgid === persistedWatermark.lastMsgId)
+    if (memIdx >= 0 && persistedIdx >= 0) {
+      return persistedIdx > memIdx ? persistedWatermark : memWatermark
+    }
+  }
+  return memWatermark
 }
 
 export class CommandRouter {
@@ -318,23 +369,23 @@ export class CommandRouter {
           }
           return
         }
-        const keepPending = await this.routeGroupMemberMessage(ctx)
-        if (!keepPending && !ownerDmSilent) {
+        const outcome = await this.routeGroupMemberMessage(ctx)
+        if (outcome === 'done' && !ownerDmSilent) {
           await this.tuituiManager.markImMessageDone(toTarget, messageId)
         }
         return
       }
 
       if (cleanedText.startsWith('/')) {
-        const keepPendingEmoji = await this.dispatchSlashCommand(ctx)
-        if (!keepPendingEmoji && !ownerDmSilent) {
+        const outcome = await this.dispatchSlashCommand(ctx)
+        if (outcome === 'done' && !ownerDmSilent) {
           await this.tuituiManager.markImMessageDone(toTarget, messageId)
         }
         return
       }
 
-      const keepPendingEmoji = await this.routeNonSlashMessage(ctx)
-      if (!keepPendingEmoji && !ownerDmSilent) {
+      const outcome = await this.routeNonSlashMessage(ctx)
+      if (outcome === 'done' && !ownerDmSilent) {
         await this.tuituiManager.markImMessageDone(toTarget, messageId)
       }
     } catch (err) {
@@ -441,10 +492,10 @@ export class CommandRouter {
   }
 
   // ---------------------------------------------------------------------------
-  // Slash Commands (returns `true` if async Bot run keeps `👀` pending)
+  // Slash Commands (returns `'pending'` if async Bot run keeps `👀`, `'cancelled'` if aborted)
   // ---------------------------------------------------------------------------
 
-  private async dispatchSlashCommand(ctx: MessageContext): Promise<boolean> {
+  private async dispatchSlashCommand(ctx: MessageContext): Promise<DispatchEmojiOutcome> {
     const { token, rest } = parseFirstToken(ctx.cleanedText)
     const cmdRaw = token.slice(1)
     const cmd = cmdRaw.toLowerCase()
@@ -462,27 +513,36 @@ export class CommandRouter {
     switch (cmd) {
       case 'help':
         await this.cmdHelp(ctx)
-        return false
+        return 'done'
       case 'status':
         await this.cmdStatus(ctx)
-        return false
+        return 'done'
       case 'bots':
         await this.cmdBots(ctx)
-        return false
+        return 'done'
+      case 'clear':
+      case 'reset':
+      case 'new':
+        await this.cmdClear(ctx)
+        return 'done'
+      case 'cancel':
+      case 'stop':
+        await this.cmdCancel(ctx, rest)
+        return 'done'
       case 'bind':
       case 'bind-bot':
         await this.cmdBindBot(ctx, rest)
-        return false
+        return 'done'
       case 'unbind':
         await this.cmdUnbind(ctx)
-        return false
+        return 'done'
       case 'pair':
         await this.sendReply(
           ctx.replyTarget,
           '⚠️ `/pair` 仅支持在私聊中使用，请直接私聊机器人发送 `/pair <6位配对码>`。',
           ctx.ownerDmSilent ? undefined : ctx.messageId
         )
-        return false
+        return 'done'
       default: {
         // Check if `/<BotName> <prompt>` matches an enabled Orca Bot route
         const botRoute = await this.configStore.getBotRouteMeta(cmdRaw)
@@ -494,7 +554,7 @@ export class CommandRouter {
           `未识别的命令或 Bot 路由 \`/${cmdRaw}\`。发送 \`/help\` 或 \`/bots\` 查看可用列表。`,
           ctx.ownerDmSilent ? undefined : ctx.messageId
         )
-        return false
+        return 'done'
       }
     }
   }
@@ -522,6 +582,8 @@ export class CommandRouter {
       '- `/help` — 查看帮助与当前路由',
       '- `/status` — 查看桥接状态、活跃请求与路由配置',
       '- `/bots` — 列出已配置的 Orca Bot 路由并发送绑定卡片',
+      '- `/clear` — 清理当前会话上下文并重置增量历史水位（别名 `/reset`、`/new`，不中止在途任务）',
+      '- `/cancel [request_id]` — 取消当前会话在途请求的桥接回传（别名 `/stop`）',
       '- `/<BotName> <消息>` — 临时指定某个 Orca Bot 处理本条消息'
     ]
 
@@ -579,6 +641,131 @@ export class CommandRouter {
       allowBindActions: !ctx.unlistedGroup
     })
     await this.tuituiManager.sendInteractive(ctx.replyTarget, card)
+  }
+
+  private async cmdClear(ctx: MessageContext): Promise<void> {
+    const cancelledQuestionIds = await this.botBridge.cancelPendingQuestionsForConversation({
+      kind: ctx.kind,
+      targetId: ctx.targetId,
+      reason: '会话上下文已通过 /clear 重置，该决策卡片已失效'
+    })
+
+    const originPrefix = ctx.ownerDmSilent
+      ? `🔒 **[私密回执 · 来自 ${ctx.conversationLabel}]**\n`
+      : ''
+    const cardNote =
+      cancelledQuestionIds.length > 0
+        ? `，已清理 ${cancelledQuestionIds.length} 张未答复决策卡`
+        : ''
+    const scopeNote =
+      ctx.kind === 'group'
+        ? '后续增量群聊上下文将仅从本次清理之后开始拉取，'
+        : ''
+    const replyText =
+      `${originPrefix}🧹 已清理当前会话上下文${cardNote}。${scopeNote}下一条消息将注入一次性 \`[CONTEXT_RESET]\` 隔离标记并作为全新话题处理。\n` +
+      'ℹ️ 当前正在执行的在途任务不会被强杀；如需中断回传请发送 `/cancel`。'
+
+    const replyResp = await this.sendReply(
+      ctx.replyTarget,
+      replyText,
+      ctx.ownerDmSilent ? undefined : ctx.messageId
+    )
+
+    // In owner-dm mode, the confirmation is sent to the admin's DM, so its msgid is NOT a group message ID.
+    const replyMsgId = !ctx.ownerDmSilent ? extractMessageId(replyResp) : undefined
+    const clearMsgId = replyMsgId ?? ctx.messageId
+    const clearedAt = Math.max(ctx.eventTimestampMs ?? 0, Date.now())
+
+    await this.configStore.saveContextReset({
+      kind: ctx.kind,
+      targetId: ctx.targetId,
+      clearedAt,
+      ...(clearMsgId ? { clearMsgId } : {})
+    })
+
+    if (ctx.kind === 'group') {
+      const prefix = `${ctx.targetId}::`
+      const nextWatermark: GroupContextWatermark = {
+        ...(clearMsgId ? { lastMsgId: clearMsgId } : {}),
+        lastTimestampMs: clearedAt
+      }
+      for (const key of this.groupContextWatermarks.keys()) {
+        if (key.startsWith(prefix)) {
+          this.groupContextWatermarks.set(key, nextWatermark)
+        }
+      }
+    }
+  }
+
+  private async cmdCancel(ctx: MessageContext, arg: string): Promise<void> {
+    const originPrefix = ctx.ownerDmSilent
+      ? `🔒 **[私密回执 · 来自 ${ctx.conversationLabel}]**\n`
+      : ''
+    const disclaimer =
+      'ℹ️ 注意：插件仅中断桥接回传并拦截后续回调，不强杀 Orca 本地进程。'
+    const requestId = arg.trim().split(/\s+/)[0] ?? ''
+
+    if (requestId) {
+      const res = await this.botBridge.cancelConversationRequests({
+        kind: ctx.kind,
+        targetId: ctx.targetId,
+        actorAccount: ctx.senderAccount,
+        requestId
+      })
+      let replyText: string
+      if (res.wrongConversation) {
+        replyText = `${originPrefix}❌ 请求 \`${requestId}\` 不属于当前会话，禁止跨会话取消。`
+      } else if (res.notFound) {
+        replyText = `${originPrefix}⚠️ 未找到请求 \`${requestId}\`（可能已完成、已过期或编号不存在）。`
+      } else if (res.alreadyFinished) {
+        replyText = `${originPrefix}ℹ️ 请求 \`${requestId}\` 已完成或已取消，无需重复操作。`
+      } else {
+        replyText = `${originPrefix}🛑 已取消请求 \`${requestId}\` 的桥接回传并清理状态。\n${disclaimer}`
+      }
+      await this.sendReply(
+        ctx.replyTarget,
+        replyText,
+        ctx.ownerDmSilent ? undefined : ctx.messageId
+      )
+      return
+    }
+
+    const [reqRes, cancelledQuestionIds] = await Promise.all([
+      this.botBridge.cancelConversationRequests({
+        kind: ctx.kind,
+        targetId: ctx.targetId,
+        actorAccount: ctx.senderAccount
+      }),
+      this.botBridge.cancelPendingQuestionsForConversation({
+        kind: ctx.kind,
+        targetId: ctx.targetId,
+        reason: '任务已通过 /cancel 取消，该决策卡片已失效'
+      })
+    ])
+
+    if (reqRes.cancelledIds.length === 0 && cancelledQuestionIds.length === 0) {
+      await this.sendReply(
+        ctx.replyTarget,
+        `${originPrefix}ℹ️ 当前会话没有进行中的 Orca Bot 请求或未答复决策卡片。`,
+        ctx.ownerDmSilent ? undefined : ctx.messageId
+      )
+      return
+    }
+
+    const parts: string[] = []
+    if (reqRes.cancelledIds.length > 0) {
+      const idsPreview = reqRes.cancelledIds.map((id) => `\`${id}\``).join('、')
+      parts.push(`已取消 ${reqRes.cancelledIds.length} 个在途请求（${idsPreview}）`)
+    }
+    if (cancelledQuestionIds.length > 0) {
+      parts.push(`已失效 ${cancelledQuestionIds.length} 张未答复决策卡`)
+    }
+    const replyText = `${originPrefix}🛑 ${parts.join('，')}。\n${disclaimer}`
+    await this.sendReply(
+      ctx.replyTarget,
+      replyText,
+      ctx.ownerDmSilent ? undefined : ctx.messageId
+    )
   }
 
   private async cmdBindBot(ctx: MessageContext, arg: string): Promise<void> {
@@ -673,16 +860,16 @@ export class CommandRouter {
   // Message Forwarding to Orca Bot Bridge
   // ---------------------------------------------------------------------------
 
-  private async routeGroupMemberMessage(ctx: MessageContext): Promise<boolean> {
+  private async routeGroupMemberMessage(ctx: MessageContext): Promise<DispatchEmojiOutcome> {
     const binding = await this.configStore.findBindingByTarget(ctx.kind, ctx.targetId)
     const botName = await this.configStore.resolveDefaultBotName(binding?.botName, ctx.settings)
     if (!botName) {
-      return false
+      return 'done'
     }
     return this.dispatchPromptToBot(ctx, botName, ctx.cleanedText)
   }
 
-  private async routeNonSlashMessage(ctx: MessageContext): Promise<boolean> {
+  private async routeNonSlashMessage(ctx: MessageContext): Promise<DispatchEmojiOutcome> {
     const binding = ctx.unlistedGroup
       ? undefined
       : await this.configStore.findBindingByTarget(ctx.kind, ctx.targetId)
@@ -694,7 +881,7 @@ export class CommandRouter {
         '尚未配置默认 Orca Bot 或绑定当前会话。请在 Orca 右侧 Tuitui Bot 面板添加 Bot 路由，或使用 `/bots` / `/bind-bot <Bot名>`。',
         ctx.ownerDmSilent ? undefined : ctx.messageId
       )
-      return false
+      return 'done'
     }
 
     return this.dispatchPromptToBot(ctx, botName, ctx.cleanedText)
@@ -704,7 +891,21 @@ export class CommandRouter {
     ctx: MessageContext,
     botName: string,
     promptBody: string
-  ): Promise<boolean> {
+  ): Promise<DispatchEmojiOutcome> {
+    const contextState = await this.configStore
+      .getContextState(ctx.kind, ctx.targetId)
+      .catch(() => undefined)
+    const persistedWatermark: GroupContextWatermark | undefined = contextState
+      ? {
+          ...(contextState.clearMsgId ? { lastMsgId: contextState.clearMsgId } : {}),
+          lastTimestampMs: contextState.clearedAt
+        }
+      : undefined
+    const pendingResetAt =
+      ctx.role !== 'group_member' && contextState?.resetNoticePending
+        ? contextState.clearedAt
+        : undefined
+
     const watermarkKey =
       ctx.kind === 'group' && !ctx.unlistedGroup
         ? `${ctx.targetId}::${botName.trim().toLowerCase()}`
@@ -716,7 +917,8 @@ export class CommandRouter {
             ctx.toTarget,
             ctx.settings.recentGroupContextLimit,
             ctx.messageId,
-            ctx.eventTimestampMs
+            ctx.eventTimestampMs,
+            persistedWatermark
           )
         : undefined
 
@@ -729,6 +931,7 @@ export class CommandRouter {
       conversationKind: ctx.kind,
       conversationLabel: ctx.conversationLabel,
       recentGroupMessages: historyDelta?.items,
+      contextResetAt: pendingResetAt,
       dynamicSecrets: ctx.dynamicSecrets
     })
 
@@ -746,21 +949,29 @@ export class CommandRouter {
     })
 
     if (!res.ok) {
+      if (res.cancelled) {
+        return 'cancelled'
+      }
       await this.sendReply(
         ctx.replyTarget,
         `❌ ${res.error ?? '转发到 Orca Bot 失败。'}`,
         ctx.ownerDmSilent ? undefined : ctx.messageId
       )
-      return false
+      return 'done'
     }
 
-    // Advance the per-group incremental watermark ONLY after dispatch succeeds
+    // Advance the per-group incremental watermark and consume the one-time reset banner ONLY after dispatch succeeds
     if (watermarkKey && historyDelta?.nextWatermark) {
       this.rememberGroupWatermark(watermarkKey, historyDelta.nextWatermark)
     }
+    if (pendingResetAt !== undefined) {
+      await this.configStore
+        .consumeContextResetNotice(ctx.kind, ctx.targetId, pendingResetAt)
+        .catch(() => {})
+    }
 
     // Keep 👀 pending until tuitui_bridge_complete / fail / timeout flips it
-    return true
+    return 'pending'
   }
 
   // ---------------------------------------------------------------------------
@@ -978,7 +1189,8 @@ export class CommandRouter {
     target: ToTarget,
     limit: number,
     currentMessageId?: string,
-    currentTimestampMs?: number
+    currentTimestampMs?: number,
+    persistedWatermark?: GroupContextWatermark
   ): Promise<{ items: RecentHistoryItem[]; nextWatermark?: GroupContextWatermark }> {
     const client = this.tuituiManager.getClient()
     const fallbackWatermark: GroupContextWatermark | undefined =
@@ -1041,7 +1253,11 @@ export class CommandRouter {
         })
       }
 
-      const prevWatermark = this.groupContextWatermarks.get(watermarkKey)
+      const prevWatermark = selectEffectiveGroupWatermark(
+        this.groupContextWatermarks.get(watermarkKey),
+        persistedWatermark,
+        annotated
+      )
       let delta = annotated
 
       if (prevWatermark) {
@@ -1106,8 +1322,8 @@ export class CommandRouter {
     target: ToTarget,
     text: string,
     referenceMessageId?: string
-  ): Promise<void> {
-    await this.tuituiManager.sendMarkdownOrAttachment(target, text, {
+  ): Promise<TuituiApiResponse> {
+    return this.tuituiManager.sendMarkdownOrAttachment(target, text, {
       referenceMessageId
     })
   }

@@ -12,7 +12,7 @@ await esbuild.build({
   platform: 'node',
   target: 'node20',
   minify: false,
-  sourcemap: 'inline',
+  sourcemap: false,
   banner: {
     js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);"
   }

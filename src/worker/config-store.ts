@@ -10,6 +10,7 @@ import {
   type BotProfile,
   type ConnectionStatus,
   type ConversationBinding,
+  type ConversationContextState,
   type ConversationKind,
   type DiagnosticsBundle,
   type DiscoveredTarget,
@@ -36,6 +37,7 @@ export const STORAGE_KEY_BOT_ROUTES = 'tuitui.botRoutes.v1'
 export const STORAGE_KEY_AUDIT_LOGS = 'tuitui.auditLogs.v1'
 export const STORAGE_KEY_CONVERSATIONS = 'tuitui.conversations.v1'
 export const STORAGE_KEY_REPLY_HANDLES = 'tuitui.replyHandles.v1'
+export const STORAGE_KEY_CONTEXT_STATES = 'tuitui.contextStates.v1'
 export const STORAGE_KEY_ROUTE_VERIFIED = 'tuitui.routeVerified.v1'
 export const STORAGE_KEY_DISCOVERED_TARGETS = 'tuitui.discoveredTargets.v1'
 export const STORAGE_KEY_SETUP = 'tuitui.setup.v1'
@@ -51,6 +53,7 @@ export const MAX_WS_TRANSITIONS = 20
 export const MAX_API_ERRORS = 20
 export const MAX_PERSISTED_CONVERSATIONS = 500
 export const MAX_PERSISTED_REPLY_HANDLES = 500
+export const MAX_CONTEXT_STATES = 500
 export const MAX_ROUTE_VERIFICATIONS = 64
 export const MAX_DISCOVERED_TARGETS = 30
 export const DISCOVERY_MIN_INTERVAL_MS = 60_000
@@ -654,6 +657,95 @@ export class ConfigStore {
   }
 
   // ---------------------------------------------------------------------------
+  // Conversation Context Reset Watermarks (tuitui.contextStates.v1)
+  // ---------------------------------------------------------------------------
+
+  async listContextStates(): Promise<ConversationContextState[]> {
+    const raw = await this.orca.storage.get(STORAGE_KEY_CONTEXT_STATES)
+    if (!Array.isArray(raw)) return []
+    const result: ConversationContextState[] = []
+    for (const item of raw) {
+      const parsed = normalizeContextState(item)
+      if (parsed) result.push(parsed)
+    }
+    return result
+  }
+
+  async getContextState(
+    kind: 'direct' | 'group',
+    targetId: string
+  ): Promise<ConversationContextState | undefined> {
+    const cleanTarget = targetId.trim()
+    if (!cleanTarget) return undefined
+    const id = makeBindingId(kind, cleanTarget)
+    const list = await this.listContextStates()
+    return list.find((item) => item.id === id)
+  }
+
+  async saveContextReset(input: {
+    kind: 'direct' | 'group'
+    targetId: string
+    clearedAt: number
+    clearMsgId?: string
+  }): Promise<ConversationContextState> {
+    return this.runSerialized(STORAGE_KEY_CONTEXT_STATES, async () => {
+      const cleanTarget = input.targetId.trim()
+      const id = makeBindingId(input.kind, cleanTarget)
+      const now = Date.now()
+      const clearedAt =
+        Number.isFinite(input.clearedAt) && input.clearedAt > 0 ? input.clearedAt : now
+      const clearMsgId = input.clearMsgId?.trim() || undefined
+      const record: ConversationContextState = {
+        id,
+        kind: input.kind,
+        targetId: cleanTarget,
+        clearedAt,
+        ...(clearMsgId ? { clearMsgId } : {}),
+        resetNoticePending: true,
+        updatedAt: now
+      }
+
+      const list = await this.listContextStates()
+      const next = [record, ...list.filter((item) => item.id !== id)]
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+        .slice(0, MAX_CONTEXT_STATES)
+      await this.orca.storage.set(STORAGE_KEY_CONTEXT_STATES, toJsonValue(next))
+      return record
+    })
+  }
+
+  async consumeContextResetNotice(
+    kind: 'direct' | 'group',
+    targetId: string,
+    expectedClearedAt?: number
+  ): Promise<boolean> {
+    return this.runSerialized(STORAGE_KEY_CONTEXT_STATES, async () => {
+      const cleanTarget = targetId.trim()
+      if (!cleanTarget) return false
+      const id = makeBindingId(kind, cleanTarget)
+      const list = await this.listContextStates()
+      const existing = list.find((item) => item.id === id)
+      if (!existing || !existing.resetNoticePending) {
+        return false
+      }
+      if (expectedClearedAt !== undefined && existing.clearedAt !== expectedClearedAt) {
+        return false
+      }
+
+      const updated: ConversationContextState = {
+        ...existing,
+        resetNoticePending: false,
+        updatedAt: Date.now()
+      }
+      const next = [updated, ...list.filter((item) => item.id !== id)]
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+        .slice(0, MAX_CONTEXT_STATES)
+      await this.orca.storage.set(STORAGE_KEY_CONTEXT_STATES, toJsonValue(next))
+      return true
+    })
+  }
+
+  // ---------------------------------------------------------------------------
   // Route Verifications (tuitui.routeVerified.v1)
   // ---------------------------------------------------------------------------
 
@@ -1238,6 +1330,36 @@ function normalizeReplyHandle(raw: unknown): ReplyHandleBinding | null {
     pairingRevision: raw.pairingRevision,
     targetBot: raw.targetBot,
     updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : Date.now()
+  }
+}
+
+function normalizeContextState(raw: unknown): ConversationContextState | null {
+  if (!isPlainObject(raw)) return null
+  if (
+    typeof raw.id !== 'string' ||
+    !raw.id.trim() ||
+    (raw.kind !== 'direct' && raw.kind !== 'group') ||
+    typeof raw.targetId !== 'string' ||
+    !raw.targetId.trim() ||
+    typeof raw.clearedAt !== 'number' ||
+    !Number.isFinite(raw.clearedAt) ||
+    raw.clearedAt <= 0
+  ) {
+    return null
+  }
+  return {
+    id: raw.id.trim(),
+    kind: raw.kind,
+    targetId: raw.targetId.trim(),
+    clearedAt: raw.clearedAt,
+    ...(typeof raw.clearMsgId === 'string' && raw.clearMsgId.trim()
+      ? { clearMsgId: raw.clearMsgId.trim() }
+      : {}),
+    resetNoticePending: Boolean(raw.resetNoticePending),
+    updatedAt:
+      typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt)
+        ? raw.updatedAt
+        : raw.clearedAt
   }
 }
 

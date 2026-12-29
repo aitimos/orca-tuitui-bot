@@ -38,6 +38,18 @@ export const DEFAULT_SHORTCUT_COMMANDS: readonly TuituiShortcutCommand[] = [
     tag: 'Orca'
   },
   {
+    name: '清理上下文',
+    content: '/clear',
+    description: '清理当前会话上下文并重置增量历史水位（不中止在途任务）',
+    tag: 'Orca'
+  },
+  {
+    name: '取消执行',
+    content: '/cancel',
+    description: '取消当前会话在途请求的桥接回传并清理未答复卡片',
+    tag: 'Orca'
+  },
+  {
     name: '绑定 Bot',
     content: '/bind-bot ',
     description: '将当前会话绑定到指定 Orca Bot 路由 (Admin)',
