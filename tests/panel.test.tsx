@@ -198,15 +198,15 @@ describe('Tuitui Bot panel v0.2.1 (src/panel.tsx)', () => {
 
       // Tab 2: People & Group Allowlist with real name/group search
       await p.select({ type: 'Tabs' }, 'access')
-      await p.type({ type: 'Input', label: '搜索推推同事（姓名或账号）' }, '王五', { replace: true })
+      await p.type({ type: 'Input', label: '添加同事' }, '王五', { replace: true })
       await p.press({ type: 'Button', text: '搜索' })
       assert.ok(recordedRequests.some((r) => r.name === 'tuitui.searchUsers'))
       assert.ok(p.find({ type: 'Text', text: '王五 (wangwu)' }))
 
-      await p.press({ type: 'Button', text: '加白名单' })
+      await p.press({ type: 'Button', text: '白名单' })
       assert.ok(recordedRequests.some((r) => r.name === 'tuitui.addAccountAccess'))
 
-      await p.press({ type: 'Button', text: '拉取机器人所在群聊' })
+      await p.press({ type: 'Button', text: '拉取所在群' })
       assert.ok(recordedRequests.some((r) => r.name === 'tuitui.listRobotGroups'))
       assert.ok(p.find({ type: 'Text', text: '产品评审群' }))
 

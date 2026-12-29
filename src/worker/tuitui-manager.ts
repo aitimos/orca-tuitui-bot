@@ -111,6 +111,7 @@ export class TuituiManager {
   private pendingCount = 0
   private connectionGen = 0
   private activeAppId = ''
+  private emojiUnsupportedLogged = false
 
   constructor(options: TuituiManagerOptions) {
     this.orca = options.orca
@@ -460,12 +461,15 @@ export class TuituiManager {
     cancel = false
   ): Promise<boolean> {
     const client = this.client
-    if (!client || !messageId) return false
+    if (!client || !messageId || this.emojiUnsupportedLogged) return false
     try {
       await client.im.emojiReaction({ to: target, messageId, emoji, cancel })
       return true
     } catch (err) {
       const msg = this.redactMessage(err instanceof Error ? err.message : String(err))
+      if (msg.includes('不合法的emoji')) {
+        this.emojiUnsupportedLogged = true
+      }
       this.orca.log(`[tuitui][debug] Ignored IM emoji reaction failure (${emoji}): ${msg}`)
       return false
     }

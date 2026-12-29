@@ -156,6 +156,7 @@ export class CommandRouter {
         await this.handlePairCommand({
           codeArg: pairMatch[1],
           senderAccount,
+          senderName,
           toTarget,
           messageId,
           conversationKey
@@ -320,6 +321,7 @@ export class CommandRouter {
   private async handlePairCommand(opts: {
     codeArg?: string
     senderAccount: string
+    senderName?: string
     toTarget: ToTarget
     messageId?: string
     conversationKey: string
@@ -360,6 +362,11 @@ export class CommandRouter {
     const nextValue = nextAdmins.join(', ')
 
     await this.orca.settings.set('adminAccounts', nextValue)
+    if (opts.senderName && opts.senderName !== opts.senderAccount) {
+      await this.configStore
+        .rememberDirectoryNames({ users: { [opts.senderAccount]: opts.senderName } })
+        .catch(() => {})
+    }
     this.accessControl.updateSettings({
       ...settings,
       adminAccounts: nextValue

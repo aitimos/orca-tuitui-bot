@@ -46,7 +46,7 @@ import { isSensitiveLocalPath, maskWebhookUrl, redactSecrets } from './redact.js
 import { TeamsPostHandler } from './teams-handler.js'
 import { TuituiManager, type TuituiClientFactory } from './tuitui-manager.js'
 
-export const PLUGIN_VERSION = '0.2.1'
+export const PLUGIN_VERSION = '0.2.2'
 const MCP_ACTIVITY_THROTTLE_MS = 60_000
 
 export interface WorkerRuntimeOverrides {
@@ -778,6 +778,38 @@ export async function createWorkerRuntime(
               if (!disposed) void broadcastState().catch(() => {})
             })
             .catch(() => {})
+        }
+        if (client?.user?.search) {
+          void (async () => {
+            const [s, cache] = await Promise.all([
+              configStore.getSettings(),
+              configStore.getDirectoryCache()
+            ])
+            const accounts = [
+              ...parseAccessList(s.adminAccounts),
+              ...parseAccessList(s.allowedAccounts)
+            ].filter((a) => !cache.users[a.toLowerCase()])
+            if (accounts.length === 0) return
+            const userMap: Record<string, string> = {}
+            for (const acct of accounts.slice(0, 10)) {
+              try {
+                const hits = await client.user.search(acct)
+                for (const raw of hits) {
+                  const parsed = normalizeUserSearchItem(raw)
+                  if (parsed && parsed.account.toLowerCase() === acct.toLowerCase() && parsed.name) {
+                    userMap[acct.toLowerCase()] = parsed.name
+                    break
+                  }
+                }
+              } catch {
+                // Best-effort name lookup
+              }
+            }
+            if (Object.keys(userMap).length > 0) {
+              await configStore.rememberDirectoryNames({ users: userMap })
+              if (!disposed) void broadcastState().catch(() => {})
+            }
+          })().catch(() => {})
         }
       }
       void broadcastState().catch(() => {})

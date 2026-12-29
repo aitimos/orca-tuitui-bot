@@ -127,17 +127,21 @@ function createFakeEnvironment(opts?: {
       getPostChainForAgent: async () => []
     },
     agent: {
-      buildContext: (opts: { target: unknown; messageId: string }) => ({
-        sessionKey: `sess:${opts.messageId}`,
-        messageId: opts.messageId,
-        target: opts.target
-      }),
+      buildContext: (opts: { target: unknown; messageId: string }) =>
+        Object.freeze({
+          sessionKey: `agent:app_test_1234:tuitui:direct:${opts.messageId}`,
+          messageId: opts.messageId,
+          runId: `run_${opts.messageId}`
+        }),
       report: {
         message_received: (ctx: unknown) => {
           sdkCalls.agentReports.push({ event: 'message_received', ctx })
         },
-        llm_output: (ctx: unknown) => {
-          sdkCalls.agentReports.push({ event: 'llm_output', ctx })
+        llm_input: (ctx: unknown, data: unknown) => {
+          sdkCalls.agentReports.push({ event: 'llm_input', ctx: { ctx, data } })
+        },
+        llm_output: (ctx: unknown, data: unknown) => {
+          sdkCalls.agentReports.push({ event: 'llm_output', ctx: { ctx, data } })
         },
         agent_end: (ctx: unknown) => {
           sdkCalls.agentReports.push({ event: 'agent_end', ctx })
@@ -498,6 +502,39 @@ describe('CommandRouter (v0.2.0 Pure Bot Bridge)', () => {
     assert.equal(env.botBridge.getSelfCheckSnapshot()?.state, 'confirmed')
     assert.equal(env.sdkCalls.modifyInteractive.length, 1)
     assert.equal(env.webhookRequests.length, 0)
+
+    env.botBridge.dispose()
+  })
+
+  test('reports frozen Tuitui agent context lifecycle (message_received -> llm_input -> llm_output -> agent_end) with same runId', async () => {
+    const env = createFakeEnvironment()
+    await env.connectMock()
+    await env.seedBotRoute('ReleaseBot', 'https://orca.local/hooks/release')
+
+    await env.router.handleEvent({
+      event: 'single_chat',
+      user_account: 'alice',
+      user_name: 'Alice',
+      data: { msg_type: 'text', msgid: 'm_agent_1', text: '你能做什么' }
+    } as TuituiEventBody)
+
+    assert.equal(env.webhookRequests.length, 1)
+    const reqId = String(env.webhookRequests[0].body.request_id)
+
+    await env.botBridge.handleProgress({ request_id: reqId, text: '正在分析你的问题' })
+    await env.botBridge.handleComplete({ request_id: reqId, answer: '我可以协助研发全流程' })
+
+    const events = env.sdkCalls.agentReports.map((r) => r.event)
+    assert.deepEqual(events, [
+      'message_received',
+      'llm_input',
+      'llm_output',
+      'llm_output',
+      'agent_end'
+    ])
+
+    // Same frozen context reused across start and end
+    assert.equal(env.sdkCalls.agentReports[0].ctx, env.sdkCalls.agentReports[4].ctx)
 
     env.botBridge.dispose()
   })

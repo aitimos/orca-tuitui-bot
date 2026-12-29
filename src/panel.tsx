@@ -70,8 +70,8 @@ const KIND_OPTIONS: readonly { value: ConversationKind; label: string }[] = [
 ]
 
 const GROUP_REPLY_MODE_OPTIONS: readonly { value: GroupReplyMode; label: string }[] = [
-  { value: 'in-place', label: '群内 / 频道内原地回复 (in-place)' },
-  { value: 'owner-dm', label: '私信回复给管理员 (owner-dm)' }
+  { value: 'in-place', label: '在群内 / 频道内回复' },
+  { value: 'owner-dm', label: '仅私信回复管理员（不在群里刷屏）' }
 ]
 
 const TEST_TARGET_OPTIONS: readonly { value: 'account' | 'group'; label: string }[] = [
@@ -768,17 +768,14 @@ function renderAccessTab(snapshot: PluginStateSnapshot, busy: string | null) {
     <Stack gap="md">
       {renderFeedback('access')}
 
-      {/* People allowlist with real user search */}
-      <Card
-        title="人员权限（按姓名搜索）"
-        description="底层保存唯一账号 ID，界面展示真实姓名；支持搜同事一键设为管理员或白名单操作员。"
-      >
+      {/* Card 1: People */}
+      <Card title="人员权限">
         <Stack gap="sm">
           <Row gap="xs" align="end">
             <Input
-              label="搜索推推同事（姓名或账号）"
+              label="添加同事"
               value={keyword}
-              placeholder="输入同事姓名或账号后回车"
+              placeholder="搜姓名或账号..."
               onChange={(val) => set(userSearchKeywordAtom, val)}
               onSubmit={() => doSearchUsers()}
             />
@@ -793,13 +790,13 @@ function renderAccessTab(snapshot: PluginStateSnapshot, busy: string | null) {
 
           {searchEmpty ? (
             <Text size="sm" muted>
-              未搜到匹配的推推同事，请换个关键词试试。
+              未找到匹配的同事。
             </Text>
           ) : null}
 
           {searchResults.length > 0 ? (
             <Stack gap="xs">
-              {searchResults.slice(0, 10).map((u) => (
+              {searchResults.slice(0, 8).map((u) => (
                 <Row key={u.account} justify="between" align="center" gap="xs" wrap>
                   <Stack gap="none">
                     <Text weight="medium" size="sm">
@@ -828,17 +825,13 @@ function renderAccessTab(snapshot: PluginStateSnapshot, busy: string | null) {
                             }),
                           (next) => {
                             applySnapshot(next)
-                            return {
-                              tab: 'access',
-                              tone: 'success',
-                              title: '已添加管理员',
-                              message: `${formatUserLabel(u)} 已加入管理员列表。`
-                            }
+                            set(userSearchResultsAtom, [])
+                            set(userSearchKeywordAtom, '')
                           }
                         )
                       }
                     >
-                      设为管理员
+                      管理员
                     </Button>
                     <Button
                       variant="ghost"
@@ -856,17 +849,13 @@ function renderAccessTab(snapshot: PluginStateSnapshot, busy: string | null) {
                             }),
                           (next) => {
                             applySnapshot(next)
-                            return {
-                              tab: 'access',
-                              tone: 'success',
-                              title: '已加入白名单',
-                              message: `${formatUserLabel(u)} 已加入白名单账号。`
-                            }
+                            set(userSearchResultsAtom, [])
+                            set(userSearchKeywordAtom, '')
                           }
                         )
                       }
                     >
-                      加白名单
+                      白名单
                     </Button>
                   </Row>
                 </Row>
@@ -876,16 +865,18 @@ function renderAccessTab(snapshot: PluginStateSnapshot, busy: string | null) {
 
           <Separator />
 
-          <Text weight="medium" size="sm">
-            管理员 ({snapshot.adminUsersResolved.length})
-          </Text>
-          {snapshot.adminUsersResolved.length === 0 ? (
-            <Text size="sm" muted>
-              尚未配置管理员（可在上方搜索添加，或在向导页用 /pair 认主）。
-            </Text>
-          ) : (
-            <Stack gap="xs">
-              {snapshot.adminUsersResolved.map((u) => (
+          <Stack gap="xs">
+            <Row justify="between" align="center">
+              <Text size="sm" muted>
+                管理员 ({snapshot.adminUsersResolved.length})
+              </Text>
+            </Row>
+            {snapshot.adminUsersResolved.length === 0 ? (
+              <Text size="sm" muted>
+                未设置（在上方搜索添加，或在向导页 /pair 认主）
+              </Text>
+            ) : (
+              snapshot.adminUsersResolved.map((u) => (
                 <Row key={`admin-${u.account}`} justify="between" align="center" gap="xs">
                   <Badge tone="accent">{formatUserLabel(u)}</Badge>
                   <Button
@@ -908,19 +899,15 @@ function renderAccessTab(snapshot: PluginStateSnapshot, busy: string | null) {
                     移出
                   </Button>
                 </Row>
-              ))}
-            </Stack>
-          )}
+              ))
+            )}
+          </Stack>
 
-          <Text weight="medium" size="sm">
-            白名单账号 ({snapshot.allowedAccountsResolved.length})
-          </Text>
-          {snapshot.allowedAccountsResolved.length === 0 ? (
-            <Text size="sm" muted>
-              暂无额外白名单账号（管理员默认拥有全部权限）。
-            </Text>
-          ) : (
+          {snapshot.allowedAccountsResolved.length > 0 ? (
             <Stack gap="xs">
+              <Text size="sm" muted>
+                白名单成员 ({snapshot.allowedAccountsResolved.length})
+              </Text>
               {snapshot.allowedAccountsResolved.map((u) => (
                 <Row key={`op-${u.account}`} justify="between" align="center" gap="xs">
                   <Badge tone="neutral">{formatUserLabel(u)}</Badge>
@@ -946,171 +933,173 @@ function renderAccessTab(snapshot: PluginStateSnapshot, busy: string | null) {
                 </Row>
               ))}
             </Stack>
-          )}
+          ) : null}
         </Stack>
       </Card>
 
-      {/* Robot groups live lookup + one-click allowlist */}
-      <Card
-        title="机器人所在的群聊（按群名勾选加白）"
-        description="无需手抄 groupId：拉取机器人已加入的全部群聊，直接按群名一键加入或移出白名单。"
-      >
+      {/* Card 2: Unified Groups & Teams Channels */}
+      <Card title={`群聊与频道 (${snapshot.allowedTargets.length})`}>
         <Stack gap="sm">
-          <Button
-            variant="outline"
-            disabled={busy !== null || !isOnline}
-            onPress={() =>
-              void runAction(
-                'listRobotGroups',
-                'access',
-                () => plugin.request('tuitui.listRobotGroups'),
-                (res) => {
-                  if (!res.ok) {
-                    return {
-                      tab: 'access',
-                      tone: 'danger',
-                      title: '拉取群聊失败',
-                      message: res.error || '请确认机器人在线'
-                    }
-                  }
-                  set(robotGroupsAtom, res.groups)
-                  set(robotGroupsLoadedAtom, true)
-                  return null
-                }
-              )
-            }
-          >
-            {robotGroupsLoaded ? `刷新机器人所在群 (${robotGroups.length})` : '拉取机器人所在群聊'}
-          </Button>
-
-          {robotGroupsLoaded && robotGroups.length === 0 ? (
+          <Row justify="between" align="center" wrap>
             <Text size="sm" muted>
-              机器人当前还没有加入任何推推群聊。
+              只响应已加入白名单的群或 Teams 频道
             </Text>
-          ) : null}
-
-          {robotGroups.length > 0 ? (
-            <Stack gap="xs">
-              {robotGroups.map((g) => (
-                <Row key={g.groupId} justify="between" align="center" gap="xs" wrap>
-                  <Stack gap="none">
-                    <Text weight="medium" size="sm">
-                      {g.name}
-                    </Text>
-                    <Text size="xs" muted>
-                      ID: {g.groupId}
-                    </Text>
-                  </Stack>
-                  <Button
-                    variant={g.inAllowlist ? 'ghost' : 'solid'}
-                    tone={g.inAllowlist ? 'danger' : 'accent'}
-                    size="sm"
-                    disabled={busy !== null}
-                    onPress={() =>
-                      void runAction(
-                        `toggle-grp-${g.groupId}`,
-                        'access',
-                        () =>
-                          plugin.request('tuitui.setGroupAllowlist', {
-                            groupId: g.groupId,
-                            name: g.name,
-                            enabled: !g.inAllowlist
-                          }),
-                        (next) => {
-                          applySnapshot(next)
-                          return {
-                            tab: 'access',
-                            tone: 'success',
-                            title: g.inAllowlist ? '已移出群白名单' : '已加入群白名单',
-                            message: `群「${g.name}」白名单状态已更新。`
-                          }
-                        }
-                      )
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={busy !== null || !isOnline}
+              onPress={() =>
+                void runAction(
+                  'listRobotGroups',
+                  'access',
+                  () => plugin.request('tuitui.listRobotGroups'),
+                  (res) => {
+                    if (!res.ok) {
+                      return {
+                        tab: 'access',
+                        tone: 'danger',
+                        title: '拉取群聊失败',
+                        message: res.error || '请确认机器人在线'
+                      }
                     }
-                  >
-                    {g.inAllowlist ? '移出白名单' : '加入白名单'}
-                  </Button>
+                    set(robotGroupsAtom, res.groups)
+                    set(robotGroupsLoadedAtom, true)
+                    return null
+                  }
+                )
+              }
+            >
+              {robotGroupsLoaded ? `刷新所在群 (${robotGroups.length})` : '拉取所在群'}
+            </Button>
+          </Row>
+
+          {/* Pending discovered targets (inline at top when present) */}
+          {snapshot.discoveredTargets.length > 0 ? (
+            <Stack gap="xs">
+              <Text size="xs" muted>
+                新发现的群 / 频道（被 @ 后自动捕获）
+              </Text>
+              {snapshot.discoveredTargets.map((item) => (
+                <Row key={item.id} justify="between" align="center" gap="xs" wrap>
+                  <Row gap="xs" align="center" wrap>
+                    <Badge tone="warning">新</Badge>
+                    <Text weight="medium" size="sm">
+                      {item.name || item.targetId}
+                    </Text>
+                  </Row>
+                  <Row gap="xs">
+                    <Button
+                      variant="solid"
+                      tone="accent"
+                      size="sm"
+                      disabled={busy !== null}
+                      onPress={() =>
+                        void runAction(
+                          `allow-${item.id}`,
+                          'access',
+                          () => plugin.request('tuitui.allowDiscoveredTarget', { id: item.id }),
+                          (next) => applySnapshot(next)
+                        )
+                      }
+                    >
+                      加入白名单
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={busy !== null}
+                      onPress={() =>
+                        void runAction(
+                          `dismiss-${item.id}`,
+                          'access',
+                          () => plugin.request('tuitui.dismissDiscoveredTarget', { id: item.id }),
+                          (next) => applySnapshot(next)
+                        )
+                      }
+                    >
+                      忽略
+                    </Button>
+                  </Row>
                 </Row>
               ))}
+              <Separator />
             </Stack>
           ) : null}
-        </Stack>
-      </Card>
 
-      {/* Group reply mode & per-target member read-only controls */}
-      <Card
-        title="群聊隐私策略与只读成员权限"
-        description="控制群/频道回复去向，并可按真实群成员列表点选开放只读提问。"
-      >
-        <Stack gap="sm">
-          <Select
-            label="群聊 / 频道回复模式"
-            value={snapshot.settings.groupReplyMode}
-            options={GROUP_REPLY_MODE_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
-            onChange={(val) =>
-              void runAction(
-                'setGroupReplyMode',
-                'access',
-                () =>
-                  plugin.request('tuitui.setGroupReplyMode', {
-                    mode: val === 'owner-dm' ? 'owner-dm' : 'in-place'
-                  }),
-                (next) => {
-                  applySnapshot(next)
-                  return {
-                    tab: 'access',
-                    tone: 'success',
-                    title: '回复模式已更新',
-                    message:
-                      val === 'owner-dm'
-                        ? '已切换为私密模式：群内零公开痕迹，结果私信回传给管理员。'
-                        : '已切换为原地回复模式 (in-place)。'
-                  }
-                }
-              )
-            }
-          />
+          {/* Loaded robot groups picker (inline when fetched) */}
+          {robotGroupsLoaded ? (
+            <Stack gap="xs">
+              <Text size="xs" muted>
+                机器人已加入的群聊
+              </Text>
+              {robotGroups.length === 0 ? (
+                <Text size="sm" muted>
+                  机器人尚未加入任何群聊。
+                </Text>
+              ) : (
+                robotGroups
+                  .filter((g) => !g.inAllowlist)
+                  .map((g) => (
+                    <Row key={g.groupId} justify="between" align="center" gap="xs">
+                      <Text size="sm">{g.name}</Text>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={busy !== null}
+                        onPress={() =>
+                          void runAction(
+                            `toggle-grp-${g.groupId}`,
+                            'access',
+                            () =>
+                              plugin.request('tuitui.setGroupAllowlist', {
+                                groupId: g.groupId,
+                                name: g.name,
+                                enabled: true
+                              }),
+                            (next) => applySnapshot(next)
+                          )
+                        }
+                      >
+                        加入白名单
+                      </Button>
+                    </Row>
+                  ))
+              )}
+              {robotGroups.length > 0 && robotGroups.every((g) => g.inAllowlist) ? (
+                <Text size="sm" muted>
+                  机器人所在的群已全部在白名单中。
+                </Text>
+              ) : null}
+              <Separator />
+            </Stack>
+          ) : null}
 
-          <Switch
-            label="允许管理员在非白名单群 / 频道单次 @ 机器人（unl_）"
-            checked={snapshot.settings.allowOwnerInUnlistedGroups}
-            onChange={(checked) =>
-              void runAction(
-                'setOwnerUnlistedGroupAccess',
-                'access',
-                () =>
-                  plugin.request('tuitui.setOwnerUnlistedGroupAccess', {
-                    enabled: checked
-                  }),
-                (next) => applySnapshot(next)
-              )
-            }
-          />
-
-          <Separator />
-
-          <Text weight="medium" size="sm">
-            已加白名单的群 / Teams 频道 ({snapshot.allowedTargets.length})
-          </Text>
-
+          {/* Allowlisted targets */}
           {snapshot.allowedTargets.length === 0 ? (
             <Text size="sm" muted>
-              暂无白名单群或频道。请点击上方「拉取机器人所在群聊」一键添加，或在 Teams 频道 @ 机器人后从下方加入。
+              尚未添加白名单群聊。点右上角「拉取所在群」，或在群里 @ 机器人后一键加入。
             </Text>
           ) : (
-            <Stack gap="sm">
+            <Stack gap="xs">
               {snapshot.allowedTargets.map((target) => {
                 const isPicking = pickerGroupId === target.id
                 const allowedMemberSet = new Set(target.allowedMembers.map((a) => a.toLowerCase()))
                 return (
-                  <Card
+                  <Collapsible
                     key={`${target.kind}:${target.id}`}
                     title={target.name || target.id}
-                    description={`${target.kind === 'group' ? '群聊' : 'Teams 频道'} · ID: ${target.id}`}
+                    description={
+                      target.allowAllMembers
+                        ? '全员可只读 @ 提问'
+                        : target.allowedMemberCount > 0
+                          ? `已开放 ${target.allowedMemberCount} 位成员只读提问`
+                          : '仅管理员与白名单成员可用'
+                    }
+                    defaultOpen={isPicking}
                   >
                     <Stack gap="xs">
                       <Switch
-                        label="允许本群/频道全员只读 @ 提问"
+                        label="允许全群成员只读 @ 提问"
                         checked={target.allowAllMembers}
                         disabled={busy !== null}
                         onChange={(checked) =>
@@ -1150,7 +1139,7 @@ function renderAccessTab(snapshot: PluginStateSnapshot, busy: string | null) {
                                       tab: 'access',
                                       tone: 'warning',
                                       title: '拉取群成员失败',
-                                      message: res.error || '可改用下方手动输入账号'
+                                      message: res.error || '请稍后重试'
                                     }
                                   }
                                   set(memberPickerListAtom, res.members)
@@ -1159,24 +1148,9 @@ function renderAccessTab(snapshot: PluginStateSnapshot, busy: string | null) {
                               )
                             }}
                           >
-                            {target.allowedMemberCount > 0
-                              ? `选群成员 (${target.allowedMemberCount})`
-                              : '选群成员开放只读'}
+                            按人选择 ({target.allowedMemberCount})
                           </Button>
-                        ) : (
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            disabled={busy !== null}
-                            onPress={() => {
-                              set(memberPickerGroupIdAtom, target.id)
-                              set(memberPickerListAtom, [])
-                              set(memberManualInputAtom, target.allowedMembers.join(', '))
-                            }}
-                          >
-                            按人白名单 ({target.allowedMemberCount})
-                          </Button>
-                        )}
+                        ) : null}
                         <Button
                           variant="ghost"
                           tone="danger"
@@ -1199,181 +1173,97 @@ function renderAccessTab(snapshot: PluginStateSnapshot, busy: string | null) {
                         </Button>
                       </Row>
 
-                      {isPicking ? (
+                      {isPicking && pickerMembers.length > 0 ? (
                         <Stack gap="xs">
-                          {pickerMembers.length > 0 ? (
-                            <Stack gap="xs">
-                              <Text size="xs" muted>
-                                点击同事切换该群的「按人只读白名单」（保存时自动收窄关闭全员开关）：
-                              </Text>
-                              {pickerMembers
-                                .filter((m) => !m.isBot)
-                                .slice(0, 25)
-                                .map((m) => {
-                                  const selected = allowedMemberSet.has(m.account.toLowerCase())
-                                  return (
-                                    <Row key={m.account} justify="between" align="center" gap="xs">
-                                      <Stack gap="none">
-                                        <Text size="sm">
-                                          {m.name} ({m.account})
-                                        </Text>
-                                        {m.dept.length > 0 ? (
-                                          <Text size="xs" muted>
-                                            {m.dept.join(' / ')}
-                                          </Text>
-                                        ) : null}
-                                      </Stack>
-                                      <Button
-                                        variant={selected ? 'ghost' : 'outline'}
-                                        tone={selected ? 'danger' : 'accent'}
-                                        size="sm"
-                                        disabled={busy !== null}
-                                        onPress={() => {
-                                          const nextAccounts = selected
-                                            ? target.allowedMembers.filter(
-                                                (a) => a.toLowerCase() !== m.account.toLowerCase()
-                                              )
-                                            : [...target.allowedMembers, m.account]
-                                          void runAction(
-                                            `toggle-mem-${target.id}-${m.account}`,
-                                            'access',
-                                            () =>
-                                              plugin.request('tuitui.setGroupMemberAllowlist', {
-                                                targetId: target.id,
-                                                accounts: nextAccounts
-                                              }),
-                                            (next) => {
-                                              applySnapshot(next)
-                                              set(memberManualInputAtom, nextAccounts.join(', '))
-                                            }
+                          {pickerMembers
+                            .filter((m) => !m.isBot)
+                            .slice(0, 25)
+                            .map((m) => {
+                              const selected = allowedMemberSet.has(m.account.toLowerCase())
+                              return (
+                                <Row key={m.account} justify="between" align="center" gap="xs">
+                                  <Text size="sm">
+                                    {m.name} ({m.account})
+                                  </Text>
+                                  <Button
+                                    variant={selected ? 'ghost' : 'outline'}
+                                    tone={selected ? 'danger' : 'accent'}
+                                    size="sm"
+                                    disabled={busy !== null}
+                                    onPress={() => {
+                                      const nextAccounts = selected
+                                        ? target.allowedMembers.filter(
+                                            (a) => a.toLowerCase() !== m.account.toLowerCase()
                                           )
-                                        }}
-                                      >
-                                        {selected ? '移出' : '允许'}
-                                      </Button>
-                                    </Row>
-                                  )
-                                })}
-                            </Stack>
-                          ) : null}
-
-                          <Input
-                            label="手动编辑账号（逗号分隔）"
-                            value={manualAccounts}
-                            placeholder="alice, bob"
-                            onChange={(val) => set(memberManualInputAtom, val)}
-                          />
-                          <Row gap="xs">
-                            <Button
-                              variant="solid"
-                              tone="accent"
-                              size="sm"
-                              disabled={busy !== null}
-                              onPress={() =>
-                                void runAction(
-                                  `save-mem-${target.id}`,
-                                  'access',
-                                  () =>
-                                    plugin.request('tuitui.setGroupMemberAllowlist', {
-                                      targetId: target.id,
-                                      accounts: manualAccounts
-                                        .split(/[,;\r\n]+/)
-                                        .map((s) => s.trim())
-                                        .filter(Boolean)
-                                    }),
-                                  (next) => {
-                                    applySnapshot(next)
-                                    set(memberPickerGroupIdAtom, '')
-                                    set(memberPickerListAtom, [])
-                                  }
-                                )
-                              }
-                            >
-                              保存
-                            </Button>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              onPress={() => {
-                                set(memberPickerGroupIdAtom, '')
-                                set(memberPickerListAtom, [])
-                              }}
-                            >
-                              收起
-                            </Button>
-                          </Row>
+                                        : [...target.allowedMembers, m.account]
+                                      void runAction(
+                                        `toggle-mem-${target.id}-${m.account}`,
+                                        'access',
+                                        () =>
+                                          plugin.request('tuitui.setGroupMemberAllowlist', {
+                                            targetId: target.id,
+                                            accounts: nextAccounts
+                                          }),
+                                        (next) => {
+                                          applySnapshot(next)
+                                          set(memberManualInputAtom, nextAccounts.join(', '))
+                                        }
+                                      )
+                                    }}
+                                  >
+                                    {selected ? '移出' : '允许'}
+                                  </Button>
+                                </Row>
+                              )
+                            })}
                         </Stack>
                       ) : null}
                     </Stack>
-                  </Card>
+                  </Collapsible>
                 )
               })}
             </Stack>
           )}
+
+          <Separator />
+
+          <Collapsible title="高级群聊策略" defaultOpen={false}>
+            <Stack gap="sm">
+              <Select
+                label="群内回复方式"
+                value={snapshot.settings.groupReplyMode}
+                options={GROUP_REPLY_MODE_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
+                onChange={(val) =>
+                  void runAction(
+                    'setGroupReplyMode',
+                    'access',
+                    () =>
+                      plugin.request('tuitui.setGroupReplyMode', {
+                        mode: val === 'owner-dm' ? 'owner-dm' : 'in-place'
+                      }),
+                    (next) => applySnapshot(next)
+                  )
+                }
+              />
+              <Switch
+                label="允许管理员在未加白名单的群临时 @ 机器人"
+                checked={snapshot.settings.allowOwnerInUnlistedGroups}
+                onChange={(checked) =>
+                  void runAction(
+                    'setOwnerUnlistedGroupAccess',
+                    'access',
+                    () =>
+                      plugin.request('tuitui.setOwnerUnlistedGroupAccess', {
+                        enabled: checked
+                      }),
+                    (next) => applySnapshot(next)
+                  )
+                }
+              />
+            </Stack>
+          </Collapsible>
         </Stack>
       </Card>
-
-      {/* Discovered groups / Teams channels */}
-      {snapshot.discoveredTargets.length > 0 ? (
-        <Card
-          title={`新发现的群 / Teams 频道 (${snapshot.discoveredTargets.length})`}
-          description="有人在未加白名单的群或 Teams 频道 @ 机器人时自动记录（不存正文），点击一键加入白名单。"
-        >
-          <Stack gap="sm">
-            {snapshot.discoveredTargets.map((item) => (
-              <Row key={item.id} justify="between" align="center" gap="sm" wrap>
-                <Stack gap="none">
-                  <Row gap="xs" align="center" wrap>
-                    <Badge tone="neutral">
-                      {item.kind === 'group' ? '群聊' : 'Teams 频道'}
-                    </Badge>
-                    <Text weight="medium" size="sm">
-                      {item.name || item.targetId}
-                    </Text>
-                    {item.adminMentioned ? <Badge tone="accent">管理员 @过</Badge> : null}
-                  </Row>
-                  <Text size="xs" muted>
-                    提及 {item.mentions} 次 · {formatTime(item.lastSeenAt)}
-                  </Text>
-                </Stack>
-                <Row gap="xs">
-                  <Button
-                    variant="solid"
-                    tone="accent"
-                    size="sm"
-                    disabled={busy !== null}
-                    onPress={() =>
-                      void runAction(
-                        `allow-${item.id}`,
-                        'access',
-                        () => plugin.request('tuitui.allowDiscoveredTarget', { id: item.id }),
-                        (next) => applySnapshot(next)
-                      )
-                    }
-                  >
-                    加入白名单
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    disabled={busy !== null}
-                    onPress={() =>
-                      void runAction(
-                        `dismiss-${item.id}`,
-                        'access',
-                        () => plugin.request('tuitui.dismissDiscoveredTarget', { id: item.id }),
-                        (next) => applySnapshot(next)
-                      )
-                    }
-                  >
-                    忽略
-                  </Button>
-                </Row>
-              </Row>
-            ))}
-          </Stack>
-        </Card>
-      ) : null}
     </Stack>
   )
 }

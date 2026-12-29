@@ -1,5 +1,5 @@
 import crypto from 'node:crypto'
-import type { ToTarget } from '@qihoo/tuitui-bot-sdk'
+import type { ToTarget, TuituiAgentEventContext } from '@qihoo/tuitui-bot-sdk'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
   AccessRole,
@@ -64,6 +64,7 @@ export interface PendingBotRequest {
   timedOut: boolean
   completed: boolean
   timer: ReturnType<typeof setTimeout> | null
+  agentContext?: TuituiAgentEventContext
 }
 
 export interface PendingBotQuestion {
@@ -684,11 +685,16 @@ export class OrcaBotBridge {
       }
     }
 
-    // Optional native Tuitui Agent panel report on dispatch (never report publicly for owner-dm)
+    // Optional native Tuitui Agent activity reporting (/openclaw/report)
+    // Never report publicly in owner-dm mode.
     if (settings.enableAgentReport && !ownerDm) {
-      void this.reportAgentEventSafe(pending, 'message_received', {
-        text: truncateText(payload.text, 500, 'head').text
-      })
+      pending.agentContext = this.buildAgentContext(pending)
+      if (pending.agentContext) {
+        this.reportAgentEventSafe(pending, 'message_received')
+        this.reportAgentEventSafe(pending, 'llm_input', {
+          prompt: truncateText(payload.text, 1000, 'head').text
+        })
+      }
     }
 
     await this.configStore
@@ -742,8 +748,8 @@ export class OrcaBotBridge {
     await this.deliverTextForRequest(pending, formatted)
 
     if (settings.enableAgentReport && !pending.ownerDm) {
-      void this.reportAgentEventSafe(pending, 'llm_output', {
-        text: truncateText(safeText, 500, 'head').text
+      this.reportAgentEventSafe(pending, 'llm_output', {
+        thinking: truncateText(safeText, 500, 'head').text
       })
     }
 
@@ -805,12 +811,10 @@ export class OrcaBotBridge {
     this.onStateChanged?.()
 
     if (settings.enableAgentReport && !pending.ownerDm) {
-      void this.reportAgentEventSafe(pending, 'llm_output', {
-        text: truncateText(safeAnswer, 500, 'head').text
+      this.reportAgentEventSafe(pending, 'llm_output', {
+        assistantText: truncateText(safeAnswer, 1000, 'head').text
       })
-      void this.reportAgentEventSafe(pending, 'agent_end', {
-        text: 'completed'
-      })
+      this.reportAgentEventSafe(pending, 'agent_end')
     }
 
     await this.configStore
@@ -864,9 +868,7 @@ export class OrcaBotBridge {
     }
 
     if (settings.enableAgentReport && !pending.ownerDm) {
-      void this.reportAgentEventSafe(pending, 'agent_end', {
-        text: truncateText(safeErr, 300, 'head').text
-      })
+      this.reportAgentEventSafe(pending, 'agent_end')
     }
 
     await this.configStore
@@ -1666,6 +1668,9 @@ export class OrcaBotBridge {
       await this.deliverTextForRequest(pending, notice)
       if (!pending.ownerDm) {
         await this.clearPendingEmoji(pending)
+        if (settings?.enableAgentReport) {
+          this.reportAgentEventSafe(pending, 'agent_end')
+        }
       }
     } catch (err) {
       const safeErr = sanitizeBridgeError(err, this.configStore.getCachedDynamicSecrets())
@@ -1740,13 +1745,9 @@ export class OrcaBotBridge {
     throw new Error(`Unsupported delivery target (${pending.kind})`)
   }
 
-  private async reportAgentEventSafe(
-    pending: PendingBotRequest,
-    event: 'message_received' | 'llm_output' | 'agent_end',
-    extra: { text?: string }
-  ): Promise<void> {
+  private buildAgentContext(pending: PendingBotRequest): TuituiAgentEventContext | undefined {
     const client = this.tuituiManager.getClient()
-    if (!client?.agent) return
+    if (!client?.agent?.buildContext) return undefined
     try {
       const target =
         pending.kind === 'direct'
@@ -1760,25 +1761,48 @@ export class OrcaBotBridge {
                 ...(pending.parentPostId ? { parentPostId: pending.parentPostId } : {})
               } as const)
 
-      const ctx = client.agent.buildContext({
+      return client.agent.buildContext({
         target,
         messageId: pending.sourceMessageId || pending.requestId
       })
-      ctx.runId = pending.requestId
+    } catch (err) {
+      const msg = sanitizeBridgeError(err, this.configStore.getCachedDynamicSecrets())
+      this.log(`[bot-bridge] Failed to build Tuitui agent context: ${msg}`)
+      return undefined
+    }
+  }
 
+  private reportAgentEventSafe(
+    pending: PendingBotRequest,
+    event: 'message_received' | 'llm_input' | 'llm_output' | 'agent_end',
+    extra?: { prompt?: string; thinking?: string; assistantText?: string }
+  ): void {
+    const client = this.tuituiManager.getClient()
+    if (!client?.agent?.report) return
+    const ctx = pending.agentContext ?? this.buildAgentContext(pending)
+    if (!ctx) return
+    pending.agentContext = ctx
+
+    try {
       if (event === 'message_received') {
         client.agent.report.message_received(ctx)
+      } else if (event === 'llm_input') {
+        client.agent.report.llm_input(ctx, {
+          model: pending.botName || 'orca-bot',
+          prompt: extra?.prompt || '(empty)'
+        })
       } else if (event === 'llm_output') {
         client.agent.report.llm_output(ctx, {
-          assistantTexts: extra.text ? [extra.text] : [],
-          thinking: '',
-          usage: {}
+          assistantTexts: extra?.assistantText ? [extra.assistantText] : [],
+          thinking: extra?.thinking ?? '',
+          usage: { input: 0, output: 0, cacheRead: 0, total: 0 }
         })
       } else {
         client.agent.report.agent_end(ctx)
       }
-    } catch {
-      // Non-fatal: /openclaw/report is best-effort telemetry
+    } catch (err) {
+      const msg = sanitizeBridgeError(err, this.configStore.getCachedDynamicSecrets())
+      this.log(`[bot-bridge] Tuitui agent report (${event}) failed: ${msg}`)
     }
   }
 
