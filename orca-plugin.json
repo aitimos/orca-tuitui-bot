@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "tuitui-bot",
   "name": "Tuitui Bot",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "description": "Lightweight Tuitui (推推) message bridge for Orca Bots over persistent WebSocket plus a built-in local Tuitui MCP server. No workspace or terminal access required.",
   "author": {
     "name": "aitimos",
@@ -190,9 +190,9 @@
       {
         "key": "recentGroupContextLimit",
         "type": "integer",
-        "title": "Pre-injected Recent Group Messages (0 = On-Demand Only)",
-        "description": "Optional number of recent group messages pre-injected into [REFERENCE_CONTEXT]. Defaults to 0 (recommended) so context is never forcibly sliced and the Bot fetches or searches chat history on demand via MCP.",
-        "default": 0,
+        "title": "Incremental Group Context Limit",
+        "description": "Maximum number of new (delta) group messages injected into [REFERENCE_CONTEXT] since the previous @bot turn (default 10; 0 to disable). Older history remains searchable on demand via MCP.",
+        "default": 10,
         "minimum": 0,
         "maximum": 50
       },

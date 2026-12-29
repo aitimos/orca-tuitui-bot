@@ -31,6 +31,7 @@ interface MessageContext {
   conversationKey: string
   conversationLabel: string
   messageId?: string
+  eventTimestampMs?: number
   senderAccount: string
   senderName: string
   role: AccessRole
@@ -38,6 +39,34 @@ interface MessageContext {
   cleanedText: string
   settings: PluginSettings
   dynamicSecrets: string[]
+}
+
+interface GroupContextWatermark {
+  lastMsgId?: string
+  lastTimestampMs?: number
+}
+
+const MAX_GROUP_WATERMARKS = 500
+
+function parseTimestampMs(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw < 1e12 ? raw * 1000 : raw
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed) return undefined
+    if (/^\d+$/.test(trimmed)) {
+      const num = Number(trimmed)
+      if (Number.isFinite(num) && num > 0) {
+        return num < 1e12 ? num * 1000 : num
+      }
+    }
+    const parsed = Date.parse(trimmed)
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return parsed
+    }
+  }
+  return undefined
 }
 
 export interface CommandRouterOptions {
@@ -77,6 +106,8 @@ export class CommandRouter {
   private readonly tuituiManager: TuituiManager
   private readonly botBridge: OrcaBotBridge
   private readonly onStateChanged?: () => void | Promise<void>
+  /** Per-(groupId, botName) watermark so consecutive @bot turns inject ONLY incremental new messages. */
+  private readonly groupContextWatermarks = new Map<string, GroupContextWatermark>()
 
   constructor(options: CommandRouterOptions) {
     this.orca = options.orca
@@ -97,13 +128,13 @@ export class CommandRouter {
       await this.handleChatMessage('group', body)
       return
     }
-    if (body.event === 'interactive_action') {
+    if (body.event === 'interactive_action' || body.event === 'interactive') {
       await this.handleInteractiveAction(body)
     }
   }
 
   dispose(): void {
-    // Stateless router; no in-memory timers to clear
+    this.groupContextWatermarks.clear()
   }
 
   // ---------------------------------------------------------------------------
@@ -268,6 +299,7 @@ export class CommandRouter {
       conversationKey,
       conversationLabel,
       messageId,
+      eventTimestampMs: parseTimestampMs(body.timestamp),
       senderAccount,
       senderName,
       role: decision.role,
@@ -673,9 +705,19 @@ export class CommandRouter {
     botName: string,
     promptBody: string
   ): Promise<boolean> {
-    const recentGroupMessages =
-      ctx.kind === 'group' && ctx.settings.recentGroupContextLimit > 0 && !ctx.unlistedGroup
-        ? await this.fetchRecentGroupHistorySafe(ctx.toTarget, ctx.settings.recentGroupContextLimit)
+    const watermarkKey =
+      ctx.kind === 'group' && !ctx.unlistedGroup
+        ? `${ctx.targetId}::${botName.trim().toLowerCase()}`
+        : undefined
+    const historyDelta =
+      watermarkKey && ctx.settings.recentGroupContextLimit > 0
+        ? await this.fetchIncrementalGroupHistorySafe(
+            watermarkKey,
+            ctx.toTarget,
+            ctx.settings.recentGroupContextLimit,
+            ctx.messageId,
+            ctx.eventTimestampMs
+          )
         : undefined
 
     const built = buildMessagePrompt({
@@ -686,7 +728,7 @@ export class CommandRouter {
       role: ctx.role,
       conversationKind: ctx.kind,
       conversationLabel: ctx.conversationLabel,
-      recentGroupMessages,
+      recentGroupMessages: historyDelta?.items,
       dynamicSecrets: ctx.dynamicSecrets
     })
 
@@ -712,6 +754,11 @@ export class CommandRouter {
       return false
     }
 
+    // Advance the per-group incremental watermark ONLY after dispatch succeeds
+    if (watermarkKey && historyDelta?.nextWatermark) {
+      this.rememberGroupWatermark(watermarkKey, historyDelta.nextWatermark)
+    }
+
     // Keep 👀 pending until tuitui_bridge_complete / fail / timeout flips it
     return true
   }
@@ -721,24 +768,73 @@ export class CommandRouter {
   // ---------------------------------------------------------------------------
 
   private async handleInteractiveAction(body: TuituiEventBody): Promise<void> {
-    if (!isRecord(body.data)) return
-    const callback = body.data as unknown as TuituiInteractiveCallbackMessage
-    const { payload } = extractCallbackAction(callback)
-    if (!payload) return
+    const bodyRecord = body as unknown as Record<string, unknown>
+    const rawRecord = isRecord(body.data) ? body.data : bodyRecord
+    const callback = rawRecord as unknown as TuituiInteractiveCallbackMessage
+    let { payload } = extractCallbackAction(callback)
+    if (!payload && rawRecord !== bodyRecord) {
+      payload = extractCallbackAction(bodyRecord as unknown as TuituiInteractiveCallbackMessage).payload
+    }
+    if (!payload) {
+      this.orca.log(
+        `[router] Ignored interactive event "${body.event}" without decodable action payload (keys=${Object.keys(rawRecord).join(',')})`
+      )
+      return
+    }
 
-    const rawRecord = body.data as Record<string, unknown>
-    const senderFromBody = (body.user_account ?? '').trim()
-    const senderFromUser = isRecord(rawRecord.user) && typeof rawRecord.user.account === 'string'
-      ? rawRecord.user.account.trim()
-      : ''
-    const senderFromSender =
-      isRecord(rawRecord.sender) && typeof rawRecord.sender.account === 'string'
-        ? rawRecord.sender.account.trim()
-        : ''
-    const senderAccount = senderFromBody || senderFromUser || senderFromSender
-    const senderName = (body.user_name ?? '').trim() || senderAccount
+    const extractAccount = (obj: Record<string, unknown>): string => {
+      if (isRecord(obj.user) && typeof obj.user.account === 'string' && obj.user.account.trim()) {
+        return obj.user.account.trim()
+      }
+      if (
+        isRecord(obj.sender) &&
+        typeof obj.sender.account === 'string' &&
+        obj.sender.account.trim()
+      ) {
+        return obj.sender.account.trim()
+      }
+      return ''
+    }
+    const extractName = (obj: Record<string, unknown>): string => {
+      if (isRecord(obj.user) && typeof obj.user.name === 'string' && obj.user.name.trim()) {
+        return obj.user.name.trim()
+      }
+      if (isRecord(obj.sender) && typeof obj.sender.name === 'string' && obj.sender.name.trim()) {
+        return obj.sender.name.trim()
+      }
+      return ''
+    }
 
-    const groupId = (body.group_id ?? (typeof rawRecord.group_id === 'string' ? rawRecord.group_id : '')).trim()
+    const senderAccount =
+      (body.user_account ?? '').trim() ||
+      extractAccount(rawRecord) ||
+      extractAccount(bodyRecord)
+    const senderName =
+      (body.user_name ?? '').trim() ||
+      extractName(rawRecord) ||
+      extractName(bodyRecord) ||
+      senderAccount
+
+    const extractConversationGroupId = (obj: Record<string, unknown>): string => {
+      if (typeof obj.group_id === 'string' && obj.group_id.trim()) return obj.group_id.trim()
+      if (isRecord(obj.conversation)) {
+        const convType = String(obj.conversation.type ?? '').trim().toLowerCase()
+        const targeted =
+          typeof obj.conversation.targeted === 'string' ? obj.conversation.targeted.trim() : ''
+        if (
+          targeted &&
+          (convType === 'group' || convType === 'group_chat' || convType === '2')
+        ) {
+          return targeted
+        }
+      }
+      return ''
+    }
+
+    const groupId =
+      (body.group_id ?? '').trim() ||
+      extractConversationGroupId(rawRecord) ||
+      extractConversationGroupId(bodyRecord)
     const kind: 'direct' | 'group' = groupId ? 'group' : 'direct'
     const targetId = kind === 'group' ? groupId : senderAccount
     const toTarget: ToTarget | undefined =
@@ -750,9 +846,9 @@ export class CommandRouter {
           ? { accounts: [senderAccount] }
           : undefined
     const cardMsgId =
-      typeof callback.msgid === 'string' && callback.msgid.trim()
-        ? callback.msgid.trim()
-        : undefined
+      (typeof callback.msgid === 'string' && callback.msgid.trim()) ||
+      (typeof bodyRecord.msgid === 'string' && bodyRecord.msgid.trim()) ||
+      undefined
     const conversationKey = makeBindingId(kind, targetId || 'unknown')
 
     const settings = await this.configStore.getSettings()
@@ -869,26 +965,140 @@ export class CommandRouter {
   // Helpers
   // ---------------------------------------------------------------------------
 
-  private async fetchRecentGroupHistorySafe(
+  private rememberGroupWatermark(key: string, watermark: GroupContextWatermark): void {
+    this.groupContextWatermarks.set(key, watermark)
+    if (this.groupContextWatermarks.size > MAX_GROUP_WATERMARKS) {
+      const oldest = this.groupContextWatermarks.keys().next().value
+      if (oldest) this.groupContextWatermarks.delete(oldest)
+    }
+  }
+
+  private async fetchIncrementalGroupHistorySafe(
+    watermarkKey: string,
     target: ToTarget,
-    limit: number
-  ): Promise<RecentHistoryItem[]> {
+    limit: number,
+    currentMessageId?: string,
+    currentTimestampMs?: number
+  ): Promise<{ items: RecentHistoryItem[]; nextWatermark?: GroupContextWatermark }> {
     const client = this.tuituiManager.getClient()
-    if (!client) return []
+    const fallbackWatermark: GroupContextWatermark | undefined =
+      currentMessageId || currentTimestampMs
+        ? {
+            ...(currentMessageId ? { lastMsgId: currentMessageId } : {}),
+            ...(currentTimestampMs ? { lastTimestampMs: currentTimestampMs } : {})
+          }
+        : undefined
+    if (!client) return { items: [], nextWatermark: fallbackWatermark }
+
     try {
-      const res = await client.im.getHistory(target, { limit, compactForAgent: true })
+      // Request raw records (without compactForAgent) so `msgid` and exact `timestamp`
+      // are preserved for exact incremental delta filtering.
+      const fetchLimit = Math.min(50, Math.max(limit + 5, limit))
+      const res = await client.im.getHistory(target, { limit: fetchLimit })
       const records = res as {
         msgs?: RecentHistoryItem[]
         messages?: RecentHistoryItem[]
         data?: RecentHistoryItem[]
       }
-      if (Array.isArray(records.msgs)) return records.msgs
-      if (Array.isArray(records.messages)) return records.messages
-      if (Array.isArray(records.data)) return records.data
-      if (Array.isArray(res)) return res as RecentHistoryItem[]
-      return []
+      const rawList = Array.isArray(records.msgs)
+        ? records.msgs
+        : Array.isArray(records.messages)
+          ? records.messages
+          : Array.isArray(records.data)
+            ? records.data
+            : Array.isArray(res)
+              ? (res as RecentHistoryItem[])
+              : []
+
+      type AnnotatedItem = {
+        item: RecentHistoryItem
+        msgid?: string
+        tsMs?: number
+        idx: number
+      }
+
+      const annotated: AnnotatedItem[] = rawList.map((item, idx) => {
+        const rec = item as Record<string, unknown>
+        const dataRec = isRecord(rec.data) ? rec.data : undefined
+        const rawId =
+          (typeof rec.msgid === 'string' && rec.msgid.trim()) ||
+          (dataRec && typeof dataRec.msgid === 'string' && dataRec.msgid.trim()) ||
+          undefined
+        const tsMs =
+          parseTimestampMs(rec.timestamp) ??
+          parseTimestampMs(rec.msg_time) ??
+          (dataRec ? parseTimestampMs(dataRec.timestamp) : undefined)
+        return { item, msgid: rawId, tsMs, idx }
+      })
+
+      // Sort chronologically (oldest -> newest) when timestamps are present
+      if (annotated.some((a) => a.tsMs !== undefined)) {
+        annotated.sort((a, b) => {
+          if (a.tsMs !== undefined && b.tsMs !== undefined && a.tsMs !== b.tsMs) {
+            return a.tsMs - b.tsMs
+          }
+          return a.idx - b.idx
+        })
+      }
+
+      const prevWatermark = this.groupContextWatermarks.get(watermarkKey)
+      let delta = annotated
+
+      if (prevWatermark) {
+        let slicedById = false
+        if (prevWatermark.lastMsgId) {
+          const prevIdx = annotated.findIndex((a) => a.msgid === prevWatermark.lastMsgId)
+          if (prevIdx >= 0) {
+            delta = annotated.slice(prevIdx + 1)
+            slicedById = true
+          }
+        }
+        if (!slicedById && prevWatermark.lastTimestampMs !== undefined) {
+          delta = annotated.filter(
+            (a) => a.tsMs !== undefined && a.tsMs > prevWatermark.lastTimestampMs!
+          )
+        }
+      }
+
+      // Exclude the current triggering message itself (and anything newer than it)
+      if (currentMessageId) {
+        const curIdx = delta.findIndex((a) => a.msgid === currentMessageId)
+        if (curIdx >= 0) {
+          delta = delta.slice(0, curIdx)
+        } else {
+          delta = delta.filter((a) => a.msgid !== currentMessageId)
+        }
+      }
+
+      const capped = delta.slice(-limit).map((a) => a.item)
+
+      // Compute next watermark anchored at the current triggering message (or newest seen)
+      const currentEntry = currentMessageId
+        ? annotated.find((a) => a.msgid === currentMessageId)
+        : undefined
+      const newestEntry = annotated[annotated.length - 1]
+      const nextMsgId =
+        currentMessageId ?? newestEntry?.msgid ?? prevWatermark?.lastMsgId
+      const tsCandidates = [
+        currentEntry?.tsMs,
+        currentTimestampMs,
+        newestEntry?.tsMs,
+        prevWatermark?.lastTimestampMs
+      ].filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+      const nextTimestampMs = tsCandidates.length > 0 ? Math.max(...tsCandidates) : undefined
+
+      return {
+        items: capped,
+        nextWatermark:
+          nextMsgId || nextTimestampMs !== undefined
+            ? {
+                ...(nextMsgId ? { lastMsgId: nextMsgId } : {}),
+                ...(nextTimestampMs !== undefined ? { lastTimestampMs: nextTimestampMs } : {})
+              }
+            : prevWatermark
+      }
     } catch {
-      return []
+      return { items: [], nextWatermark: fallbackWatermark }
     }
   }
 

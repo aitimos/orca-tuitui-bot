@@ -46,7 +46,7 @@ import {
   readSafeLocalFile
 } from './helpers.js'
 import { TuituiMcpServer } from './mcp-server.js'
-import { isSensitiveLocalPath, maskWebhookUrl, redactObject, redactSecrets } from './redact.js'
+import { isSensitiveLocalPath, maskWebhookUrl, redactSecrets } from './redact.js'
 import { TeamsPostHandler } from './teams-handler.js'
 import { TuituiManager, type TuituiClientFactory } from './tuitui-manager.js'
 
@@ -236,9 +236,14 @@ export async function createWorkerRuntime(
       if (
         body.event === 'single_chat' ||
         body.event === 'group_chat' ||
-        body.event === 'interactive_action'
+        body.event === 'interactive_action' ||
+        body.event === 'interactive'
       ) {
         await commandRouter.handleEvent(body)
+        return
+      }
+      if (body.event && body.event !== 'single_chat_open') {
+        orca.log(`[worker] Ignored unhandled Tuitui event "${body.event}"`)
       }
     } catch (err) {
       const msg = redactSecrets(
@@ -500,10 +505,9 @@ export async function createWorkerRuntime(
       orderAsc
     }) => {
       const client = requireConnectedClient()
-      const secrets = await configStore.getAllDynamicSecrets()
       const target: ToTarget =
         targetType === 'account' ? { accounts: [targetId] } : { groupId: targetId }
-      const raw = await client.im.getHistory(target, {
+      return client.im.getHistory(target, {
         limit: limit ?? 20,
         ...(startTime ? { startTime } : {}),
         ...(endTime ? { endTime } : {}),
@@ -512,7 +516,6 @@ export async function createWorkerRuntime(
         ...(orderAsc !== undefined ? { orderAsc } : {}),
         compactForAgent: true
       })
-      return redactObject(raw, secrets)
     },
     resolveConversationTarget: (conversationKey) => botBridge.resolveImReadTarget(conversationKey),
     searchChatHistory: async ({
@@ -528,7 +531,6 @@ export async function createWorkerRuntime(
       limit
     }) => {
       const client = requireConnectedClient()
-      const secrets = await configStore.getAllDynamicSecrets()
       const target: ToTarget =
         targetType === 'account' ? { accounts: [targetId] } : { groupId: targetId }
       const pageLimit = Math.max(1, Math.min(10, maxPages ?? 5))
@@ -603,7 +605,7 @@ export async function createWorkerRuntime(
             ...(msgTime ? { msg_time: msgTime } : {}),
             ...(uName ? { user_name: uName } : {}),
             ...(uAcct ? { user_account: uAcct } : {}),
-            text: redactSecrets(rendered, secrets)
+            text: rendered
           })
         }
 

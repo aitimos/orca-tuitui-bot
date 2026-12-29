@@ -1,4 +1,4 @@
-export const PLUGIN_VERSION = '0.2.5'
+export const PLUGIN_VERSION = '0.2.6'
 
 export type AccessMode = 'allowlist' | 'open'
 
@@ -42,7 +42,7 @@ export const DEFAULT_PLUGIN_SETTINGS: PluginSettings = {
   groupMemberChatIds: '',
   groupMemberAllowlist: '',
   allowOwnerInUnlistedGroups: false,
-  recentGroupContextLimit: 0,
+  recentGroupContextLimit: 10,
   botRequestTimeoutSec: 600,
   enableAgentReport: true,
   enableMcpServer: true,

@@ -1028,14 +1028,16 @@ export class OrcaBotBridge {
 
     const questionId = `ask_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`
 
-    const detailLines = normalizedOptions
+    const detailLinesPlain = normalizedOptions
       .filter((o) => o.detail)
-      .map((o) => `- **${o.label}**: ${o.detail}`)
+      .map((o) => `• ${o.label}：${o.detail}`)
     const baseQuestion = resolved.sourceLabel
       ? `[来自 ${resolved.sourceLabel}]\n${safeQuestion}`
       : safeQuestion
-    const fullQuestion =
-      detailLines.length > 0 ? `${baseQuestion}\n\n${detailLines.join('\n')}` : baseQuestion
+    const fullQuestionPlain =
+      detailLinesPlain.length > 0
+        ? `${baseQuestion}\n\n${detailLinesPlain.join('\n')}`
+        : baseQuestion
 
     let sentMessageId: string | undefined
 
@@ -1044,7 +1046,7 @@ export class OrcaBotBridge {
         askId: questionId,
         conversationKey: params.conversation_key,
         botName: resolved.botName,
-        question: fullQuestion,
+        question: fullQuestionPlain,
         options: normalizedOptions.map((o) => o.label),
         dynamicSecrets: secrets
       })

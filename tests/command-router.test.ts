@@ -817,4 +817,101 @@ describe('CommandRouter (v0.2.0 Pure Bot Bridge)', () => {
       env.botBridge.dispose()
     }
   })
+
+  test('injects incremental group context delta only (no duplicate history across turns) and handles Tuitui interactive callback format', async () => {
+    const env = createFakeEnvironment({ settings: { recentGroupContextLimit: 10 } })
+    await env.connectMock()
+    await env.seedBotRoute('ReleaseBot', 'https://orca.local/hooks/release')
+
+    const client = env.tuituiManager.getClient()!
+    let historyMsgs: Array<Record<string, unknown>> = [
+      { msgid: 'h1', timestamp: '1700000001', user_account: 'bob', user_name: 'Bob', data: { msg_type: 'text', text: 'old-msg-1' } },
+      { msgid: 'h2', timestamp: '1700000002', user_account: 'carol', user_name: 'Carol', data: { msg_type: 'text', text: 'old-msg-2' } },
+      { msgid: 'turn1', timestamp: '1700000003', user_account: 'alice', user_name: 'Alice', data: { msg_type: 'text', text: '@OrcaBot first question' } }
+    ]
+    client.im.getHistory = async () =>
+      ({ errcode: 0, errmsg: 'ok', cursor: '', has_more: false, time: '', msgs: historyMsgs }) as never
+
+    // Turn 1: sees old-msg-1 & old-msg-2 (excludes turn1 itself)
+    await env.router.handleEvent({
+      event: 'group_chat',
+      group_id: 'grp_1',
+      group_name: 'Eng',
+      user_account: 'alice',
+      user_name: 'Alice',
+      timestamp: '1700000003',
+      data: { msg_type: 'text', msgid: 'turn1', at_me: true, text: '@OrcaBot first question' }
+    } as TuituiEventBody)
+    const prompt1 = String(env.webhookRequests[0].body.text)
+    assert.ok(prompt1.includes('old-msg-1'))
+    assert.ok(prompt1.includes('old-msg-2'))
+
+    // Turn 2: 2 new messages arrived -> injects ONLY delta-msg-3 & delta-msg-4 (NOT old-msg-1/2!)
+    historyMsgs = [
+      ...historyMsgs,
+      { msgid: 'h3', timestamp: '1700000004', user_account: 'bob', user_name: 'Bob', data: { msg_type: 'text', text: 'delta-msg-3' } },
+      { msgid: 'h4', timestamp: '1700000005', user_account: 'carol', user_name: 'Carol', data: { msg_type: 'text', text: 'delta-msg-4' } },
+      { msgid: 'turn2', timestamp: '1700000006', user_account: 'alice', user_name: 'Alice', data: { msg_type: 'text', text: '@OrcaBot second question' } }
+    ]
+    await env.router.handleEvent({
+      event: 'group_chat',
+      group_id: 'grp_1',
+      group_name: 'Eng',
+      user_account: 'alice',
+      user_name: 'Alice',
+      timestamp: '1700000006',
+      data: { msg_type: 'text', msgid: 'turn2', at_me: true, text: '@OrcaBot second question' }
+    } as TuituiEventBody)
+    const prompt2 = String(env.webhookRequests[1].body.text)
+    assert.equal(prompt2.includes('old-msg-1'), false)
+    assert.equal(prompt2.includes('old-msg-2'), false)
+    assert.ok(prompt2.includes('delta-msg-3'))
+    assert.ok(prompt2.includes('delta-msg-4'))
+
+    // Turn 3: 0 intervening messages -> ZERO history block injected
+    historyMsgs = [
+      ...historyMsgs,
+      { msgid: 'turn3', timestamp: '1700000007', user_account: 'alice', user_name: 'Alice', data: { msg_type: 'text', text: '@OrcaBot third question' } }
+    ]
+    await env.router.handleEvent({
+      event: 'group_chat',
+      group_id: 'grp_1',
+      group_name: 'Eng',
+      user_account: 'alice',
+      user_name: 'Alice',
+      timestamp: '1700000007',
+      data: { msg_type: 'text', msgid: 'turn3', at_me: true, text: '@OrcaBot third question' }
+    } as TuituiEventBody)
+    const prompt3 = String(env.webhookRequests[2].body.text)
+    assert.equal(prompt3.includes('[REFERENCE_CONTEXT'), false)
+
+    // Tuitui native `event: "interactive"` with `conversation.targeted` + `user.account`
+    const groupConvKey = String(env.webhookRequests[0].body.conversation_key)
+    await env.botBridge.handleAsk({
+      conversation_key: groupConvKey,
+      question: 'Choose plan',
+      options: [{ label: '1A 2A', detail: 'Recommended' }, { label: '1B 2B' }]
+    })
+    const card = (env.sdkCalls.sendInteractive[0] as {
+      interactive: { body: { content: string }; action: Array<{ value: string }> }
+    }).interactive
+    assert.equal(card.body.content.includes('**'), false)
+
+    await env.router.handleEvent({
+      event: 'interactive',
+      data: {
+        msgid: 'card_grp_1',
+        user: { account: 'alice', name: 'Alice' },
+        conversation: { type: 'group', targeted: 'grp_1' },
+        action: [{ value: card.action[0].value }]
+      }
+    } as unknown as TuituiEventBody)
+
+    const cardDispatches = env.webhookRequests.filter((r) => r.body.source === 'card_action')
+    assert.equal(cardDispatches.length, 1)
+    assert.deepEqual(cardDispatches[0].body.option_labels, ['1A 2A'])
+    assert.equal(env.sdkCalls.modifyInteractive.length, 1)
+
+    env.botBridge.dispose()
+  })
 })

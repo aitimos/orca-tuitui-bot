@@ -117,8 +117,26 @@ export function extractCallbackAction(callback: TuituiInteractiveCallbackMessage
   payload: InteractiveCardActionPayload | null
   inputValues: Record<string, string>
 } {
-  const rawActionVal = callback.action?.[0]?.value ?? callback.value
-  const payload = decodeCardAction(rawActionVal)
+  let payload: InteractiveCardActionPayload | null = null
+  const rawAction = callback.action as unknown
+  if (Array.isArray(rawAction)) {
+    for (const item of rawAction) {
+      if (item && typeof item === 'object' && 'value' in item) {
+        const decoded = decodeCardAction((item as { value?: unknown }).value)
+        if (decoded) {
+          payload = decoded
+          break
+        }
+      }
+    }
+  } else if (rawAction && typeof rawAction === 'object' && 'value' in rawAction) {
+    payload = decodeCardAction((rawAction as { value?: unknown }).value)
+  }
+
+  if (!payload && callback.value !== undefined) {
+    payload = decodeCardAction(callback.value)
+  }
+
   const inputValues: Record<string, string> = {}
 
   if (Array.isArray(callback.fields)) {
