@@ -457,7 +457,24 @@ export class AccessControl {
       const teamId = input.kind === 'channel' ? (input.teamId ?? '').trim() : undefined
       const targetAllowlisted = this.isGroupOrChannelAllowlisted(input.kind, targetId, teamId, s)
 
-      if (lists.accessMode === 'open') {
+      // In `owner-dm` mode, groups and Teams channels may NEVER produce public replies;
+      // only an authorized Admin (who can receive private DM replies) is allowed to trigger.
+      if (lists.groupReplyMode === 'owner-dm') {
+        if (isAdmin && !input.userIsBot) {
+          if (lists.accessMode === 'open' || targetAllowlisted) {
+            role = 'admin'
+          } else if (lists.allowOwnerInUnlistedGroups) {
+            role = 'admin'
+            unlistedGroup = true
+          } else {
+            role = 'denied'
+            reason = 'group_not_allowed'
+          }
+        } else {
+          role = 'denied'
+          reason = 'owner_dm_admin_only'
+        }
+      } else if (lists.accessMode === 'open') {
         role = isAdmin ? 'admin' : 'operator'
       } else if (targetAllowlisted) {
         if (isAdmin) {

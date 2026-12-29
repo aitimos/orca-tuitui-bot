@@ -172,7 +172,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'tuitui_send_message',
     description:
-      'Send a text or Markdown message to a Tuitui direct account or group chat. Restricted to allowed or bound targets unless mcpAllowAnyTarget is enabled.',
+      'Send a text or Markdown message to a Tuitui direct account or group chat. Strictly restricted to allowlisted targets unless mcpAllowAnyTarget is enabled.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -203,7 +203,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'tuitui_get_chat_history',
     description:
-      'Retrieve recent chat history for a Tuitui direct account or group chat. Restricted to allowed or bound targets unless mcpAllowAnyTarget is enabled.',
+      'Retrieve recent chat history for a Tuitui direct account or group chat. Strictly restricted to allowlisted targets unless mcpAllowAnyTarget is enabled.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -231,7 +231,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'tuitui_send_teams_post',
     description:
-      'Create a new post or reply to an existing post thread in a Tuitui Teams channel. Restricted to allowed or bound channels unless mcpAllowAnyTarget is enabled.',
+      'Create a new post or reply to an existing post thread in a Tuitui Teams channel. Strictly restricted to allowlisted channels unless mcpAllowAnyTarget is enabled.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -266,7 +266,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'tuitui_get_teams_post_chain',
     description:
-      'Fetch a Tuitui Teams post and its reply thread chain. Restricted to allowed or bound channels unless mcpAllowAnyTarget is enabled.',
+      'Fetch a Tuitui Teams post and its reply thread chain. Strictly restricted to allowlisted channels unless mcpAllowAnyTarget is enabled.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1301,7 +1301,7 @@ export class TuituiMcpServer {
     if (!allowed) {
       const targetDesc = teamId ? `${kind}:${teamId}:${targetId}` : `${kind}:${targetId}`
       throw new ToolAccessError(
-        `Target "${targetDesc}" is not in the allowlist or bound conversations (enable mcpAllowAnyTarget to override)`
+        `Target "${targetDesc}" is not in the allowlist (enable mcpAllowAnyTarget to override)`
       )
     }
   }
@@ -1354,11 +1354,24 @@ export class TuituiMcpServer {
   ): Promise<unknown> {
     switch (toolName) {
       case 'tuitui_list_bindings': {
-        const [bindings, settings, allowlisted] = await Promise.all([
+        const [rawBindings, settings, allowlisted] = await Promise.all([
           this.deps.listBindings(),
           this.deps.getSettings(),
           this.deps.listAllowlistedTargets?.()
         ])
+        let bindings = rawBindings
+        if (!settings.mcpAllowAnyTarget) {
+          const allowedFlags = await Promise.all(
+            rawBindings.map((b) =>
+              this.deps.isTargetAllowed(
+                b.kind === 'direct' ? 'account' : b.kind,
+                b.targetId,
+                b.teamId
+              )
+            )
+          )
+          bindings = rawBindings.filter((_, idx) => allowedFlags[idx])
+        }
         await this.safeAudit(
           'MCP tool: tuitui_list_bindings',
           `count=${bindings.length}`,

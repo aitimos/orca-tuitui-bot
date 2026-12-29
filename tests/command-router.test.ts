@@ -609,4 +609,212 @@ describe('CommandRouter (v0.2.0 Pure Bot Bridge)', () => {
 
     env.botBridge.dispose()
   })
+
+  test('B1/B2/B3/B4/B5/B6/B7/B8/B9 regression matrix: owner-dm isolation, irreversible revocation, card redaction & retry, concurrent settlement, serialized storage, and reconnect ordering', async () => {
+    // B1: owner-dm denies operators in groups/channels and revokes in-flight public requests on switch
+    {
+      const env = createFakeEnvironment({ settings: { groupReplyMode: 'owner-dm' } })
+      await env.connectMock()
+      await env.seedBotRoute('ReleaseBot', 'https://orca.local/hooks/release')
+      await env.router.handleEvent({
+        event: 'group_chat',
+        group_id: 'grp_1',
+        user_account: 'operator_u',
+        data: { msg_type: 'text', msgid: 'op_im', at_me: true, text: 'hello' }
+      } as TuituiEventBody)
+      await env.teamsHandler.handleEvent({
+        event: 'teams_post_create',
+        user_account: 'operator_u',
+        data: {
+          team_id: 'team_1',
+          channel_id: 'ch_1',
+          post_id: 'op_tm',
+          is_reply: false,
+          at_me: true,
+          content: 'hello'
+        }
+      } as TuituiEventBody)
+      assert.equal(env.webhookRequests.length, 0)
+      assert.equal(env.sdkCalls.emojiReaction.length, 0)
+      assert.equal(env.sdkCalls.teamsEmojiReaction.length, 0)
+      assert.equal(env.sdkCalls.agentReports.length, 0)
+      env.botBridge.dispose()
+    }
+
+    // B2 & B1 switch: removed admin and appScope change permanently revoke even after settings revert
+    {
+      const env = createFakeEnvironment()
+      await env.connectMock()
+      await env.seedBotRoute('ReleaseBot', 'https://orca.local/hooks/release')
+      await env.router.handleEvent({
+        event: 'single_chat',
+        user_account: 'alice',
+        data: { msg_type: 'text', msgid: 'm_scope', text: 'hello' }
+      } as TuituiEventBody)
+      const reqId = String(env.webhookRequests[0].body.request_id)
+      const origApp = env.settingsData.appId
+      await env.configStore.updateSettings({ appId: 'other_app' })
+      const revoked = await env.botBridge.closeRevokedScopedRequests()
+      assert.equal(revoked, 1)
+      assert.equal(env.botBridge.getPendingCount(), 0)
+      await env.configStore.updateSettings({ appId: String(origApp) })
+      await assert.rejects(
+        () => env.botBridge.handleComplete({ request_id: reqId, answer: 'late' }),
+        /forbidden/i
+      )
+      env.botBridge.dispose()
+    }
+
+    // B3 & B9: decision card redacts question/options/locked card/option_labels AND retries after transient 503
+    {
+      const env = createFakeEnvironment()
+      await env.connectMock()
+      await env.seedBotRoute('ReleaseBot', 'https://orca.local/hooks/release')
+      await env.router.handleEvent({
+        event: 'single_chat',
+        user_account: 'alice',
+        data: { msg_type: 'text', msgid: 'm_card', text: 'hello' }
+      } as TuituiEventBody)
+      const convKey = String(env.webhookRequests[0].body.conversation_key)
+      const marker = 'FAKE_SECRET_MARKER_024'
+      await env.configStore.setAppSecret(marker)
+      await env.botBridge.handleAsk({
+        conversation_key: convKey,
+        question: `Confirm ${marker}`,
+        options: [`Option ${marker}`, 'Cancel']
+      })
+      const sentCard = env.sdkCalls.sendInteractive[0] as {
+        interactive: { body: { content: string }; action: Array<{ text: string; value: string }> }
+      }
+      assert.equal(sentCard.interactive.body.content.includes(marker), false)
+      assert.equal(sentCard.interactive.action[0].text.includes(marker), false)
+      assert.equal(sentCard.interactive.action[0].value.includes(marker), false)
+
+      // Inject transient 503 on first card click, then recover on retry
+      const bridgeAny = env.botBridge as unknown as { fetchImpl: typeof fetch }
+      const origFetch = bridgeAny.fetchImpl
+      bridgeAny.fetchImpl = (async () => new Response('down', { status: 503 })) as typeof fetch
+      const clickEv = {
+        event: 'interactive_action',
+        user_account: 'alice',
+        data: { msgid: 'card_1', action: [sentCard.interactive.action[0]] }
+      } as unknown as TuituiEventBody
+      await env.router.handleEvent(clickEv)
+      assert.equal(env.sdkCalls.modifyInteractive.length, 0)
+
+      bridgeAny.fetchImpl = origFetch
+      await env.router.handleEvent(clickEv)
+      assert.equal(env.sdkCalls.modifyInteractive.length, 1)
+      assert.equal(JSON.stringify(env.sdkCalls.modifyInteractive).includes(marker), false)
+      const cardDispatches = env.webhookRequests.filter((r) => r.body.source === 'card_action')
+      assert.equal(cardDispatches.length, 1)
+      assert.equal(JSON.stringify(cardDispatches[0].body.option_labels).includes(marker), false)
+      env.botBridge.dispose()
+    }
+
+    // B4 & B6: concurrent complete/fail settles strictly once; paired after_tool_call fires even after complete
+    {
+      const env = createFakeEnvironment({ settings: { groupMemberChatIds: 'grp_1' } })
+      await env.connectMock()
+      await env.seedBotRoute('ReleaseBot', 'https://orca.local/hooks/release')
+      await env.router.handleEvent({
+        event: 'group_chat',
+        group_id: 'grp_1',
+        user_account: 'member_u',
+        data: { msg_type: 'text', msgid: 'm_conc', at_me: true, text: 'check' }
+      } as TuituiEventBody)
+      const reqId = String(env.webhookRequests[0].body.request_id)
+      const trace = env.botBridge.reportMcpToolStart('tuitui_list_bindings', {})
+      assert.ok(trace)
+
+      const settled = await Promise.allSettled([
+        env.botBridge.handleComplete({ request_id: reqId, answer: 'ok' }),
+        env.botBridge.handleFail({ request_id: reqId, error: 'fail' })
+      ])
+      assert.equal(settled.filter((r) => r.status === 'fulfilled').length, 1)
+      assert.equal(env.sdkCalls.sendText.length, 1)
+      assert.equal(env.sdkCalls.agentReports.filter((r) => r.event === 'agent_end').length, 1)
+
+      env.botBridge.reportMcpToolEnd(trace, 'tuitui_list_bindings', { ok: true, result: { count: 0 } })
+      assert.deepEqual(
+        env.sdkCalls.agentReports
+          .filter((r) => r.event.endsWith('tool_call'))
+          .map((r) => r.event),
+        ['before_tool_call', 'after_tool_call']
+      )
+      env.botBridge.dispose()
+    }
+
+    // B5: unlisted group /bots card cannot create durable bindings
+    {
+      const env = createFakeEnvironment({ settings: { allowOwnerInUnlistedGroups: true } })
+      await env.connectMock()
+      await env.seedBotRoute('ReleaseBot', 'https://orca.local/hooks/release')
+      await env.router.handleEvent({
+        event: 'group_chat',
+        group_id: 'grp_unlisted',
+        user_account: 'alice',
+        data: { msg_type: 'text', msgid: 'm_unlbots', at_me: true, text: '/bots' }
+      } as TuituiEventBody)
+      const botsCard = env.sdkCalls.sendInteractive[0] as { interactive: { action?: unknown[] } }
+      assert.equal(botsCard.interactive.action, undefined)
+
+      // Even a forged bind_bot callback for an unlisted group is rejected
+      await env.router.handleEvent({
+        event: 'interactive_action',
+        user_account: 'alice',
+        group_id: 'grp_unlisted',
+        data: {
+          msgid: 'forged_1',
+          action: [{ value: encodeCardAction({ a: 'bind_bot', bot: 'ReleaseBot' }) }]
+        }
+      } as unknown as TuituiEventBody)
+      assert.deepEqual(await env.configStore.listBindings(), [])
+      env.botBridge.dispose()
+    }
+
+    // B7 & B8: serialized storage, canonical ID on binding edit, diagnostics endpoint redaction, and reconnect/disconnect ordering
+    {
+      const env = createFakeEnvironment({
+        settings: {
+          apiBaseUrl: 'https://api.example.test/robot?token=ENDPOINT_SECRET',
+          wsBaseUrl: 'wss://ws.example.test/robot?token=ENDPOINT_SECRET'
+        }
+      })
+      await env.connectMock()
+      await Promise.all([
+        env.configStore.upsertBinding({ kind: 'group', targetId: 'g_a', label: 'A', botName: 'ReleaseBot' }),
+        env.configStore.upsertBinding({ kind: 'group', targetId: 'g_b', label: 'B', botName: 'ReleaseBot' })
+      ])
+      assert.deepEqual(
+        (await env.configStore.listBindings()).map((b) => b.targetId).sort(),
+        ['g_a', 'g_b']
+      )
+      const existing = (await env.configStore.findBindingByTarget('group', 'g_a'))!
+      await env.configStore.upsertBinding({
+        id: existing.id,
+        kind: 'group',
+        targetId: 'g_a_new',
+        label: 'A New',
+        botName: 'ReleaseBot'
+      })
+      assert.equal(await env.configStore.findBindingByTarget('group', 'g_a'), undefined)
+      assert.equal((await env.configStore.findBindingByTarget('group', 'g_a_new'))?.targetId, 'g_a_new')
+
+      const diag = await env.configStore.buildDiagnosticsBundle({
+        pluginVersion: '0.2.4',
+        connectionStatus: 'connected',
+        botProfile: null,
+        mcpServer: { enabled: true, running: false, url: '', port: 19471, allowAnyTarget: false },
+        shortcutSync: { synced: false, count: 0 }
+      })
+      assert.equal(diag.apiBaseUrl.includes('ENDPOINT_SECRET'), false)
+      assert.equal(diag.wsBaseUrl.includes('ENDPOINT_SECRET'), false)
+
+      await Promise.all([env.tuituiManager.reconnect(), env.tuituiManager.disconnect()])
+      assert.equal(env.tuituiManager.getStatus(), 'disconnected')
+      assert.equal(env.tuituiManager.getClient(), null)
+      env.botBridge.dispose()
+    }
+  })
 })

@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "tuitui-bot",
   "name": "Tuitui Bot",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Lightweight Tuitui (推推) message bridge for Orca Bots over persistent WebSocket plus a built-in local Tuitui MCP server. No workspace or terminal access required.",
   "author": {
     "name": "aitimos",
@@ -232,7 +232,7 @@
         "key": "mcpAllowAnyTarget",
         "type": "boolean",
         "title": "Allow MCP Tools to Send to Any Target",
-        "description": "When disabled (recommended), MCP send tools are restricted to bound conversations and allowlisted targets.",
+        "description": "When disabled (recommended), MCP send/search/list tools are strictly restricted to allowlisted accounts, groups, and Teams channels.",
         "default": false
       }
     ]

@@ -129,6 +129,7 @@ const robotGroupsLoadedAtom = atom<boolean>(false)
 
 const memberPickerGroupIdAtom = atom<string>('')
 const memberPickerListAtom = atom<GroupMemberItem[]>([])
+const memberSearchKeywordAtom = atom<string>('')
 
 // Tab 3: Bot Routes & Bindings form atoms
 const routeNameAtom = atom<string>('')
@@ -737,7 +738,9 @@ function renderAccessTab(snapshot: PluginStateSnapshot, busy: string | null) {
   const robotGroupsLoaded = read(robotGroupsLoadedAtom)
   const pickerGroupId = read(memberPickerGroupIdAtom)
   const pickerMembers = read(memberPickerListAtom)
+  const memberSearchKeyword = read(memberSearchKeywordAtom)
   const isOnline = snapshot.connectionStatus === 'connected'
+  const isOwnerDmMode = snapshot.settings.groupReplyMode === 'owner-dm'
 
   const doSearchUsers = () => {
     const q = read(userSearchKeywordAtom).trim()
@@ -1089,11 +1092,13 @@ function renderAccessTab(snapshot: PluginStateSnapshot, busy: string | null) {
                     key={`${target.kind}:${target.id}`}
                     title={target.name || target.id}
                     description={
-                      target.allowAllMembers
-                        ? '全员可只读 @ 提问'
-                        : target.allowedMemberCount > 0
-                          ? `已开放 ${target.allowedMemberCount} 位成员只读提问`
-                          : '仅管理员与白名单成员可用'
+                      isOwnerDmMode
+                        ? '私信模式下仅管理员可用'
+                        : target.allowAllMembers
+                          ? '全员可只读 @ 提问'
+                          : target.allowedMemberCount > 0
+                            ? `已开放 ${target.allowedMemberCount} 位成员只读提问`
+                            : '仅管理员与白名单成员可用'
                     }
                     defaultOpen={isPicking}
                   >
@@ -1101,7 +1106,7 @@ function renderAccessTab(snapshot: PluginStateSnapshot, busy: string | null) {
                       <Switch
                         label="允许全群成员只读 @ 提问"
                         checked={target.allowAllMembers}
-                        disabled={busy !== null}
+                        disabled={busy !== null || isOwnerDmMode}
                         onChange={(checked) =>
                           void runAction(
                             `member-all-${target.id}`,
@@ -1121,9 +1126,10 @@ function renderAccessTab(snapshot: PluginStateSnapshot, busy: string | null) {
                           <Button
                             variant="outline"
                             size="sm"
-                            disabled={busy !== null || !isOnline}
+                            disabled={busy !== null || !isOnline || isOwnerDmMode}
                             onPress={() => {
                               set(memberPickerGroupIdAtom, target.id)
+                              set(memberSearchKeywordAtom, '')
                               void runAction(
                                 `load-members-${target.id}`,
                                 'access',
@@ -1174,8 +1180,22 @@ function renderAccessTab(snapshot: PluginStateSnapshot, busy: string | null) {
 
                       {isPicking && pickerMembers.length > 0 ? (
                         <Stack gap="xs">
+                          <Input
+                            label="筛选群成员"
+                            value={memberSearchKeyword}
+                            placeholder="按姓名或账号过滤..."
+                            onChange={(val) => set(memberSearchKeywordAtom, val)}
+                          />
                           {pickerMembers
-                            .filter((m) => !m.isBot)
+                            .filter((m) => {
+                              if (m.isBot) return false
+                              const q = memberSearchKeyword.trim().toLowerCase()
+                              if (!q) return true
+                              return (
+                                m.name.toLowerCase().includes(q) ||
+                                m.account.toLowerCase().includes(q)
+                              )
+                            })
                             .slice(0, 25)
                             .map((m) => {
                               const selected = allowedMemberSet.has(m.account.toLowerCase())
@@ -1599,7 +1619,12 @@ function renderDiagnosticsTab(snapshot: PluginStateSnapshot, busy: string | null
   const diagJson = read(diagnosticsJsonAtom)
   const mcpItems: KeyValueItem[] = [
     { label: 'MCP 地址', value: snapshot.mcpServer.url || DEFAULT_MCP_URL, code: true },
-    { label: '状态', value: snapshot.mcpServer.running ? '运行中 (13 工具)' : '未运行' },
+    {
+      label: '状态',
+      value: snapshot.mcpServer.running
+        ? `运行中 (${snapshot.mcpServer.toolCount ?? 14} 工具)`
+        : '未运行'
+    },
     {
       label: '最近调用',
       value: snapshot.mcpLastSeenAt ? formatTime(snapshot.mcpLastSeenAt) : '无'

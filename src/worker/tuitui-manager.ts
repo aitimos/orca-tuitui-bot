@@ -173,39 +173,64 @@ export class TuituiManager {
   async connect(): Promise<ConnectionStatus> {
     this.cleanupConnectionOnly()
     const gen = ++this.connectionGen
+    return this.connectWithGen(gen)
+  }
 
-    const [settings, appSecret] = await Promise.all([
-      this.configStore.getSettings(),
-      this.configStore.getAppSecret()
-    ])
-
-    const appId = settings.appId.trim()
-    if (!appId || !appSecret) {
-      const msg = 'Missing Tuitui AppID or AppSecret'
-      this.lastError = msg
-      this.transitionStatus('error', msg)
-      await this.configStore
-        .appendAuditLog({
-          level: 'warn',
-          category: 'connection',
-          message: 'Connection aborted: missing credentials'
-        })
-        .catch(() => {})
-      return this.status
-    }
-
-    this.activeAppId = appId
+  async disconnect(): Promise<ConnectionStatus> {
+    this.connectionGen += 1
+    this.cleanupConnectionOnly()
     this.lastError = undefined
-    const client = await this.clientFactory(appId, appSecret, {
-      apiBaseUrl: settings.apiBaseUrl,
-      websocketBaseUrl: settings.wsBaseUrl,
-      logger: this.createSdkLogger()
-    })
-    if (gen !== this.connectionGen) return this.status
-    this.client = client
-    this.transitionStatus('connecting', 'Initiating Tuitui WebSocket subscription')
+    this.connectedAt = undefined
+    this.transitionStatus('disconnected', 'Disconnected by request')
+    return this.status
+  }
 
+  async reconnect(): Promise<ConnectionStatus> {
+    // Claim the generation synchronously BEFORE any async boundary so a concurrent
+    // later `disconnect()` always supersedes this reconnect attempt.
+    const gen = ++this.connectionGen
+    this.cleanupConnectionOnly()
+    this.lastError = undefined
+    this.connectedAt = undefined
+    this.transitionStatus('disconnected', 'Reconnecting')
+    return this.connectWithGen(gen)
+  }
+
+  private async connectWithGen(gen: number): Promise<ConnectionStatus> {
     try {
+      const [settings, appSecret] = await Promise.all([
+        this.configStore.getSettings(),
+        this.configStore.getAppSecret()
+      ])
+      if (gen !== this.connectionGen) return this.status
+
+      const appId = settings.appId.trim()
+      if (!appId || !appSecret) {
+        const msg = 'Missing Tuitui AppID or AppSecret'
+        this.lastError = msg
+        this.transitionStatus('error', msg)
+        await this.configStore
+          .appendAuditLog({
+            level: 'warn',
+            category: 'connection',
+            message: 'Connection aborted: missing credentials'
+          })
+          .catch(() => {})
+        return this.status
+      }
+
+      this.activeAppId = appId
+      this.lastError = undefined
+      const client = await this.clientFactory(appId, appSecret, {
+        apiBaseUrl: settings.apiBaseUrl,
+        websocketBaseUrl: settings.wsBaseUrl,
+        logger: this.createSdkLogger()
+      })
+      if (gen !== this.connectionGen) return this.status
+
+      this.client = client
+      this.transitionStatus('connecting', 'Initiating Tuitui WebSocket subscription')
+
       this.subscription = client.event.subscribe({
         onEvent: async (body: TuituiEventBody) => {
           if (gen !== this.connectionGen) return
@@ -239,6 +264,8 @@ export class TuituiManager {
         }
       })
     } catch (err) {
+      if (gen !== this.connectionGen) return this.status
+      this.cleanupConnectionOnly()
       const msg = this.redactMessage(err instanceof Error ? err.message : String(err))
       this.lastError = msg
       this.recordError('ws.subscribe', err)
@@ -246,20 +273,6 @@ export class TuituiManager {
     }
 
     return this.status
-  }
-
-  async disconnect(): Promise<ConnectionStatus> {
-    this.connectionGen += 1
-    this.cleanupConnectionOnly()
-    this.lastError = undefined
-    this.connectedAt = undefined
-    this.transitionStatus('disconnected', 'Disconnected by request')
-    return this.status
-  }
-
-  async reconnect(): Promise<ConnectionStatus> {
-    await this.disconnect()
-    return this.connect()
   }
 
   async testConnection(): Promise<{ ok: boolean; bot?: BotProfile; error?: string }> {

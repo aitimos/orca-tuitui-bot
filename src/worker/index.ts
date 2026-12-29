@@ -29,7 +29,8 @@ import {
   buildAppScope,
   OrcaBotBridge,
   routeFingerprint,
-  scopedRouteKey
+  scopedRouteKey,
+  type McpToolTrace
 } from './bot-bridge.js'
 import { CommandRouter } from './command-router.js'
 import {
@@ -148,8 +149,9 @@ function buildAllowedTargetsSummary(
 ): AllowedTargetSummary[] {
   const allowedGroups = parseAccessList(settings.allowedGroups)
   const allowedChannels = parseAccessList(settings.allowedTeamsChannels)
-  const wholeSet = new Set(effectiveGroupMemberChatIds(settings))
-  const memberMap = effectiveGroupMemberAllowlist(settings)
+  const memberAccessActive = settings.groupReplyMode === 'in-place'
+  const wholeSet = new Set(memberAccessActive ? effectiveGroupMemberChatIds(settings) : [])
+  const memberMap = memberAccessActive ? effectiveGroupMemberAllowlist(settings) : {}
 
   const nameByGroup = new Map<string, string>(Object.entries(directoryCache.groups))
   const nameByChannel = new Map<string, string>(Object.entries(directoryCache.channels))
@@ -300,6 +302,7 @@ export async function createWorkerRuntime(
   })
 
   // Built-in Local Streamable HTTP MCP Server
+  // Strictly enforces configured allowlists (routing bindings do NOT bypass allowlist removal).
   const isTargetAllowedForMcp = async (
     kind: 'account' | 'group' | 'channel' | 'team',
     targetId: string,
@@ -309,30 +312,8 @@ export async function createWorkerRuntime(
     const cleanTeam = teamId?.trim()
     if (!cleanTarget) return false
 
-    const [settings, bindings] = await Promise.all([
-      configStore.getSettings(),
-      configStore.listBindings()
-    ])
+    const settings = await configStore.getSettings()
 
-    // 1. Check existing conversation bindings (never includes unlisted `unl_` targets)
-    for (const b of bindings) {
-      if (kind === 'account' && b.kind === 'direct') {
-        if (b.targetId.toLowerCase() === cleanTarget.toLowerCase()) return true
-      } else if (kind === 'group' && b.kind === 'group') {
-        if (b.targetId === cleanTarget) return true
-      } else if (kind === 'team' && b.kind === 'channel') {
-        if (b.teamId === cleanTarget) return true
-      } else if (kind === 'channel' && b.kind === 'channel') {
-        if (
-          b.targetId === cleanTarget &&
-          (!cleanTeam || !b.teamId || b.teamId === cleanTeam)
-        ) {
-          return true
-        }
-      }
-    }
-
-    // 2. Check configured allowlists
     if (kind === 'account') {
       const admins = parseAccessList(settings.adminAccounts).map((a) => a.toLowerCase())
       const allowed = parseAccessList(settings.allowedAccounts).map((a) => a.toLowerCase())
@@ -492,11 +473,7 @@ export async function createWorkerRuntime(
     onActivity: recordMcpActivity,
     onToolStart: (toolName, args) => botBridge.reportMcpToolStart(toolName, args),
     onToolFinish: (trace, toolName, outcome) =>
-      botBridge.reportMcpToolEnd(
-        trace as { requestId: string; toolCallId: string } | null,
-        toolName,
-        outcome
-      ),
+      botBridge.reportMcpToolEnd(trace as McpToolTrace | null, toolName, outcome),
     onAudit: async (summary, detail, level = 'info') => {
       await configStore.appendAuditLog({
         level,

@@ -538,10 +538,14 @@ export class CommandRouter {
 
   private async cmdBots(ctx: MessageContext): Promise<void> {
     const [binding, routes] = await Promise.all([
-      this.configStore.findBindingByTarget(ctx.kind, ctx.targetId),
+      ctx.unlistedGroup
+        ? Promise.resolve(undefined)
+        : this.configStore.findBindingByTarget(ctx.kind, ctx.targetId),
       this.configStore.listBotRoutes()
     ])
-    const card = buildBotListCard(routes, binding?.botName, ctx.settings.defaultBotName)
+    const card = buildBotListCard(routes, binding?.botName, ctx.settings.defaultBotName, {
+      allowBindActions: !ctx.unlistedGroup
+    })
     await this.tuituiManager.sendInteractive(ctx.replyTarget, card)
   }
 
@@ -800,9 +804,26 @@ export class CommandRouter {
       return
     }
 
-    // 2. Bind Bot Picker Card (`bind_bot`, Admin-only)
+    // 2. Bind Bot Picker Card (`bind_bot`, Admin-only, never persists unlisted groups)
     if (payload.a === 'bind_bot') {
       if (!this.accessControl.canPerform(decision.role, 'admin')) {
+        return
+      }
+      if (
+        decision.unlistedGroup ||
+        (kind === 'group' &&
+          settings.accessMode !== 'open' &&
+          !this.accessControl.isGroupOrChannelAllowlisted('group', targetId, undefined, settings))
+      ) {
+        await this.configStore
+          .appendAuditLog({
+            level: 'warn',
+            category: 'auth',
+            actor: senderAccount,
+            conversationId: conversationKey,
+            message: 'Rejected bind_bot card click for non-allowlisted group'
+          })
+          .catch(() => {})
         return
       }
       const botName = payload.bot?.trim() ?? ''

@@ -58,14 +58,23 @@ export interface PendingBotRequest {
   senderRole: AccessRole
   ownerDm?: OwnerDmDelivery
   unlistedGroup?: boolean
-  memberRevoked?: boolean
-  unlistedRevoked?: boolean
+  revoked?: boolean
   createdAt: number
+  timeoutMs: number
   timedOut: boolean
   completed: boolean
   settling?: boolean
+  agentEnded?: boolean
   timer: ReturnType<typeof setTimeout> | null
   agentContext?: TuituiAgentEventContext
+}
+
+export interface McpToolTrace {
+  requestId: string
+  toolCallId: string
+  agentContext: TuituiAgentEventContext
+  startedAt: number
+  finished: boolean
 }
 
 export interface PendingBotQuestion {
@@ -77,6 +86,7 @@ export interface PendingBotQuestion {
   messageId?: string
   createdAt: number
   answered: boolean
+  submitting?: boolean
 }
 
 interface SelfCheckInternalState {
@@ -431,7 +441,7 @@ export class OrcaBotBridge {
   getPendingCount(): number {
     let count = 0
     for (const req of this.pendingRequests.values()) {
-      if (!req.completed && !req.timedOut && !req.memberRevoked && !req.unlistedRevoked) {
+      if (!req.completed && !req.timedOut && !req.revoked) {
         count += 1
       }
     }
@@ -454,23 +464,19 @@ export class OrcaBotBridge {
 
   /**
    * Re-evaluates all active requests against current settings and permanently revokes
-   * any `group_member` (`mem_`), `unlistedGroup` (`unl_`), or `ownerDm` requests whose
-   * policy/pairing has been narrowed or revoked.
+   * any request whose app scope, sender role, target allowlist, or reply visibility
+   * is no longer authorized.
    */
   async closeRevokedScopedRequests(opts?: { all?: boolean }): Promise<number> {
     const settings = await this.configStore.getSettings()
     let revokedCount = 0
     for (const req of this.pendingRequests.values()) {
-      if (req.completed) continue
+      if (req.completed || req.revoked) continue
       const refusal = opts?.all
-        ? req.senderRole === 'group_member' || req.unlistedGroup || req.ownerDm
-          ? 'forbidden: revoked'
-          : null
-        : this.scopedAccessRefusal(req, settings)
+        ? 'forbidden: revoked'
+        : this.requestAccessRefusal(req, settings)
       if (refusal) {
-        if (req.senderRole === 'group_member') req.memberRevoked = true
-        if (req.unlistedGroup) req.unlistedRevoked = true
-        if (req.ownerDm) req.unlistedRevoked = true
+        req.revoked = true
         this.clearRequestTimer(req)
         revokedCount += 1
       }
@@ -646,15 +652,13 @@ export class OrcaBotBridge {
       ...(ownerDm ? { ownerDm } : {}),
       ...(opts.unlistedGroup ? { unlistedGroup: true } : {}),
       createdAt: now,
+      timeoutMs,
       timedOut: false,
       completed: false,
       timer: null
     }
 
-    pending.timer = setTimeout(() => {
-      void this.handleRequestTimeout(requestId, settings.botRequestTimeoutSec)
-    }, timeoutMs)
-    pending.timer.unref?.()
+    this.armRequestTimer(pending, settings.botRequestTimeoutSec)
     this.pendingRequests.set(requestId, pending)
     this.pruneFinishedRequests()
     this.emitPendingCount()
@@ -734,7 +738,7 @@ export class OrcaBotBridge {
     }
 
     const settings = await this.configStore.getSettings()
-    const refusal = this.scopedAccessRefusal(pending, settings)
+    const refusal = this.requestAccessRefusal(pending, settings)
     if (refusal) {
       this.markRevoked(pending)
       throw new BridgeForbiddenError(refusal)
@@ -768,49 +772,68 @@ export class OrcaBotBridge {
     params: BridgeCompleteParams
   ): Promise<{ ok: true; request_id: string; late: boolean }> {
     const pending = this.pendingRequests.get(params.request_id)
-    if (!pending) {
+    if (!pending || pending.completed) {
       throw new Error(`Unknown or expired request_id: ${params.request_id}`)
+    }
+    if (pending.revoked) {
+      throw new BridgeForbiddenError('forbidden: request was permanently revoked')
     }
     if (pending.settling) {
       throw new Error(`Request is already being finalized: ${params.request_id}`)
     }
 
-    const settings = await this.configStore.getSettings()
-    const refusal = this.scopedAccessRefusal(pending, settings)
-    if (refusal) {
-      this.markRevoked(pending)
-      throw new BridgeForbiddenError(refusal)
-    }
-
-    const wasTimedOut = pending.timedOut
-    const secrets = await this.configStore.getAllDynamicSecrets()
-    const safeAnswer = redactSecrets(params.answer.trim(), secrets)
-
-    let deliveredText = safeAnswer
-    if (pending.ownerDm) {
-      const originHeader = `🔒 **[私密回复 · 来自 ${pending.chatName}]**`
-      deliveredText = wasTimedOut
-        ? `${originHeader}\nℹ️ [${pending.botName} 延迟回复]\n\n${safeAnswer}`
-        : `${originHeader}\n\n${safeAnswer}`
-    } else if (wasTimedOut) {
-      deliveredText = `ℹ️ [${pending.botName} 延迟回复]\n\n${safeAnswer}`
-    }
-
-    const filename = `${sanitizeFilenameSegment(pending.botName)}-reply.md`
-
+    // Acquire exclusive settlement lock synchronously BEFORE any await so concurrent
+    // complete/fail/timeout calls can never produce duplicate deliveries or double agent_end.
     pending.settling = true
+    this.clearRequestTimer(pending)
+
+    let settings: PluginSettings
+    let safeAnswer: string
+    const wasTimedOut = pending.timedOut
     try {
+      settings = await this.configStore.getSettings()
+      const refusal = this.requestAccessRefusal(pending, settings)
+      if (refusal) {
+        pending.settling = false
+        this.markRevoked(pending)
+        throw new BridgeForbiddenError(refusal)
+      }
+
+      const secrets = await this.configStore.getAllDynamicSecrets()
+      safeAnswer = redactSecrets(params.answer.trim(), secrets)
+
+      let deliveredText = safeAnswer
+      if (pending.ownerDm) {
+        const originHeader = `🔒 **[私密回复 · 来自 ${pending.chatName}]**`
+        deliveredText = wasTimedOut
+          ? `${originHeader}\nℹ️ [${pending.botName} 延迟回复]\n\n${safeAnswer}`
+          : `${originHeader}\n\n${safeAnswer}`
+      } else if (wasTimedOut) {
+        deliveredText = `ℹ️ [${pending.botName} 延迟回复]\n\n${safeAnswer}`
+      }
+
+      const filename = `${sanitizeFilenameSegment(pending.botName)}-reply.md`
+
       await this.deliverMarkdownForRequest(pending, deliveredText, {
         filename,
         referenceMessageId: wasTimedOut || pending.ownerDm ? undefined : pending.sourceMessageId
       })
     } catch (err) {
       pending.settling = false
+      if (
+        !(err instanceof BridgeForbiddenError) &&
+        !pending.revoked &&
+        !pending.completed &&
+        !pending.timedOut &&
+        !this.disposed
+      ) {
+        this.rearmRemainingTimer(pending)
+      }
       throw err
     }
 
-    this.clearRequestTimer(pending)
     pending.completed = true
+    pending.settling = false
     this.pendingRequests.delete(params.request_id)
     this.emitPendingCount()
 
@@ -831,7 +854,7 @@ export class OrcaBotBridge {
       this.reportAgentEventSafe(pending, 'llm_output', {
         assistantText: truncateText(safeAnswer, 1000, 'head').text
       })
-      this.reportAgentEventSafe(pending, 'agent_end')
+      this.reportAgentEndOnce(pending)
     }
 
     await this.configStore
@@ -850,42 +873,60 @@ export class OrcaBotBridge {
     params: BridgeFailParams
   ): Promise<{ ok: true; request_id: string; late: boolean }> {
     const pending = this.pendingRequests.get(params.request_id)
-    if (!pending) {
+    if (!pending || pending.completed) {
       throw new Error(`Unknown or expired request_id: ${params.request_id}`)
+    }
+    if (pending.revoked) {
+      throw new BridgeForbiddenError('forbidden: request was permanently revoked')
     }
     if (pending.settling) {
       throw new Error(`Request is already being finalized: ${params.request_id}`)
     }
 
-    const settings = await this.configStore.getSettings()
-    const refusal = this.scopedAccessRefusal(pending, settings)
-    if (refusal) {
-      this.markRevoked(pending)
-      throw new BridgeForbiddenError(refusal)
-    }
-
-    const wasTimedOut = pending.timedOut
-    const secrets = await this.configStore.getAllDynamicSecrets()
-    const safeErr = sanitizeBridgeError(params.error, secrets)
-    const originTag = pending.ownerDm ? ` · 来自 ${pending.chatName}` : ''
-    const prefix = wasTimedOut
-      ? `❌ [${pending.botName}${originTag} 延迟失败通知]`
-      : `❌ [${pending.botName}${originTag}]`
-    const message = `${prefix} 处理失败：${safeErr}`
-
+    // Acquire exclusive settlement lock synchronously BEFORE any await.
     pending.settling = true
+    this.clearRequestTimer(pending)
+
+    let settings: PluginSettings
+    let safeErr: string
+    const wasTimedOut = pending.timedOut
     try {
+      settings = await this.configStore.getSettings()
+      const refusal = this.requestAccessRefusal(pending, settings)
+      if (refusal) {
+        pending.settling = false
+        this.markRevoked(pending)
+        throw new BridgeForbiddenError(refusal)
+      }
+
+      const secrets = await this.configStore.getAllDynamicSecrets()
+      safeErr = sanitizeBridgeError(params.error, secrets)
+      const originTag = pending.ownerDm ? ` · 来自 ${pending.chatName}` : ''
+      const prefix = wasTimedOut
+        ? `❌ [${pending.botName}${originTag} 延迟失败通知]`
+        : `❌ [${pending.botName}${originTag}]`
+      const message = `${prefix} 处理失败：${safeErr}`
+
       await this.deliverMarkdownForRequest(pending, message, {
         filename: `${sanitizeFilenameSegment(pending.botName)}-error.log`,
         referenceMessageId: wasTimedOut || pending.ownerDm ? undefined : pending.sourceMessageId
       })
     } catch (err) {
       pending.settling = false
+      if (
+        !(err instanceof BridgeForbiddenError) &&
+        !pending.revoked &&
+        !pending.completed &&
+        !pending.timedOut &&
+        !this.disposed
+      ) {
+        this.rearmRemainingTimer(pending)
+      }
       throw err
     }
 
-    this.clearRequestTimer(pending)
     pending.completed = true
+    pending.settling = false
     this.pendingRequests.delete(params.request_id)
     this.emitPendingCount()
 
@@ -894,7 +935,7 @@ export class OrcaBotBridge {
     }
 
     if (settings.enableAgentReport && !pending.ownerDm) {
-      this.reportAgentEventSafe(pending, 'agent_end')
+      this.reportAgentEndOnce(pending)
     }
 
     await this.configStore
@@ -917,14 +958,19 @@ export class OrcaBotBridge {
     const settings = await this.configStore.getSettings()
     const resolved = await this.resolveProactiveTarget(params.conversation_key, settings)
 
+    const secrets = await this.configStore.getAllDynamicSecrets()
+    const safeQuestion = redactSecrets(params.question.trim(), secrets)
+
     const normalizedOptions: Array<{ label: string; detail?: string }> = params.options
       .map((item) => {
         if (typeof item === 'string') {
-          return { label: item.trim() }
+          return { label: redactSecrets(item.trim(), secrets) }
         }
         return {
-          label: item.label.trim(),
-          ...(item.detail?.trim() ? { detail: item.detail.trim() } : {})
+          label: redactSecrets(item.label.trim(), secrets),
+          ...(item.detail?.trim()
+            ? { detail: redactSecrets(item.detail.trim(), secrets) }
+            : {})
         }
       })
       .filter((item) => item.label.length > 0)
@@ -933,15 +979,14 @@ export class OrcaBotBridge {
       throw new Error('At least one non-empty option is required for bridge ask')
     }
 
-    const secrets = await this.configStore.getAllDynamicSecrets()
     const questionId = `ask_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`
 
     const detailLines = normalizedOptions
       .filter((o) => o.detail)
       .map((o) => `- **${o.label}**: ${o.detail}`)
     const baseQuestion = resolved.sourceLabel
-      ? `[来自 ${resolved.sourceLabel}]\n${params.question.trim()}`
-      : params.question.trim()
+      ? `[来自 ${resolved.sourceLabel}]\n${safeQuestion}`
+      : safeQuestion
     const fullQuestion =
       detailLines.length > 0 ? `${baseQuestion}\n\n${detailLines.join('\n')}` : baseQuestion
 
@@ -965,7 +1010,7 @@ export class OrcaBotBridge {
       const text = [
         `🤖 **${resolved.botName} 请求确认** (ID: \`${questionId}\`)`,
         '',
-        redactSecrets(params.question.trim(), secrets),
+        safeQuestion,
         '',
         ...optionLines,
         '',
@@ -982,7 +1027,7 @@ export class OrcaBotBridge {
       questionId,
       conversationKey: params.conversation_key,
       botName: resolved.botName,
-      question: params.question.trim(),
+      question: safeQuestion,
       options: normalizedOptions,
       ...(sentMessageId ? { messageId: sentMessageId } : {}),
       createdAt: Date.now(),
@@ -1265,16 +1310,26 @@ export class OrcaBotBridge {
     }
 
     const questionId = payload.rid?.trim()
-    const selectedOption = payload.opt?.trim() || payload.txt?.trim() || ''
+    const rawOptionToken = payload.opt?.trim() || payload.txt?.trim() || ''
     const question = questionId ? this.pendingQuestions.get(questionId) : undefined
     const conversationKey = payload.ck?.trim() || question?.conversationKey
 
-    if (!selectedOption) {
+    if (!rawOptionToken) {
       return { ok: false, error: '未识别到有效选项。' }
     }
     if (!conversationKey) {
       return { ok: false, error: '对应的 Orca Bot 会话已过期，请重新发起对话。' }
     }
+
+    const secrets = await this.configStore.getAllDynamicSecrets()
+    let selectedOption = rawOptionToken
+    if (question && /^\d+$/.test(rawOptionToken)) {
+      const idx = Number(rawOptionToken)
+      if (idx >= 0 && idx < question.options.length) {
+        selectedOption = question.options[idx].label
+      }
+    }
+    selectedOption = redactSecrets(selectedOption, secrets)
 
     const settings = await this.configStore.getSettings()
     let resolved: Awaited<ReturnType<OrcaBotBridge['resolveProactiveTarget']>>
@@ -1313,31 +1368,24 @@ export class OrcaBotBridge {
       return { ok: false, error: '该决策卡片已被处理，请勿重复提交。' }
     }
 
+    if (question?.submitting) {
+      return { ok: false, error: '该决策卡片正在提交中，请稍候。' }
+    }
+
+    // Mark submitting synchronously before awaiting webhook dispatch; only lock & mark
+    // answered AFTER the webhook confirms receipt so transient 5xx failures remain retryable.
     if (question) {
-      question.answered = true
+      question.submitting = true
     }
 
-    if (imTarget && cardMsgId) {
-      await this.tuituiManager
-        .modifyInteractive(
-          imTarget,
-          cardMsgId,
-          buildLockedCard(
-            `🤖 ${resolved.botName} 确认已提交`,
-            `✅ ${actorLabel} 选择了：${selectedOption}`,
-            question ? truncateText(question.question, 300, 'head').text : undefined
+    const safeQuestionText = question ? redactSecrets(question.question, secrets) : undefined
+    const refContext =
+      question && safeQuestionText
+        ? wrapReferenceContext(
+            `Original Bot Question (${question.questionId}):\n${safeQuestionText}`,
+            secrets
           )
-        )
-        .catch(() => {})
-    }
-
-    const secrets = await this.configStore.getAllDynamicSecrets()
-    const refContext = question
-      ? wrapReferenceContext(
-          `Original Bot Question (${question.questionId}):\n${question.question}`,
-          secrets
-        )
-      : ''
+        : ''
     const userBlock = formatUserRequestBlock(
       `Selected card option: ${selectedOption}`,
       sender.name,
@@ -1368,31 +1416,60 @@ export class OrcaBotBridge {
           ownerDmOverride: undefined
         }
 
-    const dispatchRes = await this.dispatchToBot({
-      botName: resolved.botName,
-      kind: targetMeta.kind,
-      targetId: targetMeta.targetId,
-      teamId: targetMeta.teamId,
-      parentPostId: targetMeta.parentPostId,
-      chatName: targetMeta.chatName,
-      messageId: cardMsgId,
-      senderAccount: sender.account,
-      senderName: sender.name,
-      senderRole: sender.role,
-      conversationKeyOverride: conversationKey,
-      ownerDmOverride: targetMeta.ownerDmOverride,
-      text: promptText,
-      source: 'card_action',
-      action: 'answer',
-      optionLabels: [selectedOption],
-      questionId
-    })
+    let dispatchRes: DispatchToBotResult
+    try {
+      dispatchRes = await this.dispatchToBot({
+        botName: resolved.botName,
+        kind: targetMeta.kind,
+        targetId: targetMeta.targetId,
+        teamId: targetMeta.teamId,
+        parentPostId: targetMeta.parentPostId,
+        chatName: targetMeta.chatName,
+        messageId: cardMsgId,
+        senderAccount: sender.account,
+        senderName: sender.name,
+        senderRole: sender.role,
+        conversationKeyOverride: conversationKey,
+        ownerDmOverride: targetMeta.ownerDmOverride,
+        text: promptText,
+        source: 'card_action',
+        action: 'answer',
+        optionLabels: [selectedOption],
+        questionId
+      })
+    } catch (err) {
+      if (question) question.submitting = false
+      throw err
+    }
 
-    if (!dispatchRes.ok && imTarget) {
+    if (!dispatchRes.ok) {
+      if (question) question.submitting = false
+      if (imTarget) {
+        await this.tuituiManager
+          .sendMarkdownOrAttachment(
+            imTarget,
+            `❌ 回调 Orca Bot 失败（可重试点击卡片）：${dispatchRes.error ?? '未知错误'}`
+          )
+          .catch(() => {})
+      }
+      return dispatchRes
+    }
+
+    if (question) {
+      question.submitting = false
+      question.answered = true
+    }
+
+    if (imTarget && cardMsgId) {
       await this.tuituiManager
-        .sendMarkdownOrAttachment(
+        .modifyInteractive(
           imTarget,
-          `❌ 回调 Orca Bot 失败：${dispatchRes.error ?? '未知错误'}`
+          cardMsgId,
+          buildLockedCard(
+            `🤖 ${resolved.botName} 确认已提交`,
+            `✅ ${actorLabel} 选择了：${selectedOption}`,
+            safeQuestionText ? truncateText(safeQuestionText, 300, 'head').text : undefined
+          )
         )
         .catch(() => {})
     }
@@ -1454,17 +1531,33 @@ export class OrcaBotBridge {
     return null
   }
 
-  private scopedAccessRefusal(req: PendingBotRequest, settings: PluginSettings): string | null {
-    if (req.memberRevoked) {
-      return 'forbidden: group member request was revoked'
-    }
-    if (req.unlistedRevoked) {
-      return 'forbidden: request access was revoked'
+  private requestAccessRefusal(req: PendingBotRequest, settings: PluginSettings): string | null {
+    if (req.revoked) {
+      return 'forbidden: request was permanently revoked'
     }
 
     const currentScope = buildAppScope(settings.apiBaseUrl, settings.appId)
     if (req.appScope !== currentScope) {
       return 'forbidden: Tuitui app scope changed'
+    }
+
+    const senderLower = req.senderAccount.trim().toLowerCase()
+    const admins = parseAccessList(settings.adminAccounts).map((a) => a.toLowerCase())
+    const allowedAccounts = parseAccessList(settings.allowedAccounts).map((a) => a.toLowerCase())
+
+    // Re-verify sender role authorization under current settings for ALL request roles
+    if (req.senderRole === 'admin') {
+      if (!admins.includes(senderLower)) {
+        return 'forbidden: sender is no longer an admin'
+      }
+    } else if (req.senderRole === 'operator') {
+      if (
+        settings.accessMode !== 'open' &&
+        !admins.includes(senderLower) &&
+        !allowedAccounts.includes(senderLower)
+      ) {
+        return 'forbidden: operator account was removed from allowlist'
+      }
     }
 
     if (req.ownerDm) {
@@ -1476,36 +1569,44 @@ export class OrcaBotBridge {
       if (dmRefusal) return dmRefusal
     }
 
-    if (req.senderRole === 'group_member' && (req.kind === 'group' || req.kind === 'channel')) {
-      if (settings.groupReplyMode !== 'in-place') {
-        return 'forbidden: groupReplyMode switched away from in-place'
+    if (req.kind === 'group' || req.kind === 'channel') {
+      // Any non-private group/channel request is revoked if reply mode switched to owner-dm
+      if (!req.ownerDm && settings.groupReplyMode === 'owner-dm') {
+        return 'forbidden: groupReplyMode switched to owner-dm; public delivery revoked'
       }
-      const allowlisted = this.accessControl
-        ? this.accessControl.isGroupOrChannelAllowlisted(req.kind, req.targetId, req.teamId, settings)
-        : true
-      if (!allowlisted) {
-        return 'forbidden: target removed from allowlist'
-      }
-      if (
-        !isGroupMemberOptedIn({
-          kind: req.kind,
-          targetId: req.targetId,
-          teamId: req.teamId,
-          userAccount: req.senderAccount,
-          settings
-        })
-      ) {
-        return 'forbidden: group member read-only access revoked'
-      }
-    }
 
-    if (req.unlistedGroup) {
-      if (!settings.allowOwnerInUnlistedGroups) {
-        return 'forbidden: allowOwnerInUnlistedGroups disabled'
-      }
-      const admins = parseAccessList(settings.adminAccounts).map((a) => a.toLowerCase())
-      if (!admins.includes(req.senderAccount.trim().toLowerCase())) {
-        return 'forbidden: sender is no longer an admin'
+      if (req.senderRole === 'group_member') {
+        if (settings.groupReplyMode !== 'in-place') {
+          return 'forbidden: groupReplyMode switched away from in-place'
+        }
+        const allowlisted = this.accessControl
+          ? this.accessControl.isGroupOrChannelAllowlisted(req.kind, req.targetId, req.teamId, settings)
+          : true
+        if (!allowlisted) {
+          return 'forbidden: target removed from allowlist'
+        }
+        if (
+          !isGroupMemberOptedIn({
+            kind: req.kind,
+            targetId: req.targetId,
+            teamId: req.teamId,
+            userAccount: req.senderAccount,
+            settings
+          })
+        ) {
+          return 'forbidden: group member read-only access revoked'
+        }
+      } else if (req.unlistedGroup) {
+        if (!settings.allowOwnerInUnlistedGroups) {
+          return 'forbidden: allowOwnerInUnlistedGroups disabled'
+        }
+      } else if (settings.accessMode !== 'open') {
+        const allowlisted = this.accessControl
+          ? this.accessControl.isGroupOrChannelAllowlisted(req.kind, req.targetId, req.teamId, settings)
+          : true
+        if (!allowlisted) {
+          return 'forbidden: target group or channel removed from allowlist'
+        }
       }
     }
 
@@ -1513,14 +1614,13 @@ export class OrcaBotBridge {
   }
 
   private markRevoked(req: PendingBotRequest): void {
-    if (req.senderRole === 'group_member') req.memberRevoked = true
-    if (req.unlistedGroup || req.ownerDm) req.unlistedRevoked = true
+    req.revoked = true
     this.clearRequestTimer(req)
     this.emitPendingCount()
   }
 
   private canAttemptPendingRequest(req: PendingBotRequest): boolean {
-    if (this.disposed || req.completed || req.memberRevoked || req.unlistedRevoked) {
+    if (this.disposed || req.completed || req.revoked) {
       return false
     }
     return true
@@ -1583,14 +1683,9 @@ export class OrcaBotBridge {
             settings
           )
         : true
-      const binding = await this.configStore.findBindingByTarget(
-        conv.kind,
-        conv.targetId,
-        conv.teamId
-      )
-      if (!allowlisted && !binding) {
+      if (!allowlisted) {
         throw new BridgeForbiddenError(
-          'forbidden: target group or channel is no longer allowlisted or bound'
+          'forbidden: target group or channel is no longer allowlisted'
         )
       }
     }
@@ -1676,10 +1771,29 @@ export class OrcaBotBridge {
 
   private async handleRequestTimeout(requestId: string, timeoutSec: number): Promise<void> {
     const pending = this.pendingRequests.get(requestId)
-    if (!pending || pending.completed || pending.timedOut || this.disposed) return
+    if (
+      !pending ||
+      pending.completed ||
+      pending.timedOut ||
+      pending.revoked ||
+      pending.settling ||
+      this.disposed
+    ) {
+      return
+    }
 
     const settings = await this.configStore.getSettings().catch(() => null)
-    if (settings && this.scopedAccessRefusal(pending, settings)) {
+    // Re-check state after async boundary in case complete/fail/revoke won the race
+    if (
+      pending.completed ||
+      pending.timedOut ||
+      pending.revoked ||
+      pending.settling ||
+      this.disposed
+    ) {
+      return
+    }
+    if (settings && this.requestAccessRefusal(pending, settings)) {
       this.markRevoked(pending)
       return
     }
@@ -1695,7 +1809,7 @@ export class OrcaBotBridge {
       if (!pending.ownerDm) {
         await this.clearPendingEmoji(pending)
         if (settings?.enableAgentReport) {
-          this.reportAgentEventSafe(pending, 'agent_end')
+          this.reportAgentEndOnce(pending)
         }
       }
     } catch (err) {
@@ -1773,12 +1887,15 @@ export class OrcaBotBridge {
 
   /**
    * Reports an MCP tool invocation (`before_tool_call` / `after_tool_call`) to Tuitui's
-   * native Agent execution detail panel when an active non-owner-dm request is in flight.
+   * native Agent execution detail panel ONLY when the call unambiguously maps to a single
+   * active non-owner-dm request. Emits strictly PII-free metadata (tool name, arg keys,
+   * status, count, duration) and captures `agentContext` in the returned trace so the
+   * paired `after_tool_call` still fires even if the request settles concurrently.
    */
   reportMcpToolStart(
     toolName: string,
     args: Record<string, unknown>
-  ): { requestId: string; toolCallId: string } | null {
+  ): McpToolTrace | null {
     if (
       toolName === 'tuitui_bridge_complete' ||
       toolName === 'tuitui_bridge_fail' ||
@@ -1786,7 +1903,7 @@ export class OrcaBotBridge {
     ) {
       return null
     }
-    const pending = this.findActiveReportableRequest(args)
+    const pending = this.findUnambiguousReportableRequest(args)
     if (!pending) return null
 
     const client = this.tuituiManager.getClient()
@@ -1796,14 +1913,20 @@ export class OrcaBotBridge {
     pending.agentContext = ctx
 
     const toolCallId = `tc_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`
-    const safeParams = this.sanitizeToolPayload(args)
+    const startedAt = Date.now()
     try {
       client.agent.report.before_tool_call(ctx, {
         toolCallId,
         toolName,
-        params: safeParams as Record<string, unknown>
+        params: { argKeys: Object.keys(args).sort() }
       })
-      return { requestId: pending.requestId, toolCallId }
+      return {
+        requestId: pending.requestId,
+        toolCallId,
+        agentContext: ctx,
+        startedAt,
+        finished: false
+      }
     } catch (err) {
       const msg = sanitizeBridgeError(err, this.configStore.getCachedDynamicSecrets())
       this.log(`[bot-bridge] Tuitui agent report (before_tool_call) failed: ${msg}`)
@@ -1812,31 +1935,39 @@ export class OrcaBotBridge {
   }
 
   reportMcpToolEnd(
-    trace: { requestId: string; toolCallId: string } | null,
+    trace: McpToolTrace | null,
     toolName: string,
     outcome: { ok: boolean; result?: unknown; error?: string }
   ): void {
-    if (!trace) return
-    const pending = this.pendingRequests.get(trace.requestId)
-    if (!pending || pending.ownerDm) return
+    if (!trace || trace.finished) return
+    trace.finished = true
 
     const client = this.tuituiManager.getClient()
     if (!client?.agent?.report?.after_tool_call) return
-    const ctx = pending.agentContext
-    if (!ctx) return
 
-    const resultPayload = outcome.ok
-      ? this.sanitizeToolPayload(outcome.result ?? { ok: true })
+    const durationMs = Math.max(0, Date.now() - trace.startedAt)
+    const count =
+      outcome.ok &&
+      outcome.result &&
+      typeof outcome.result === 'object' &&
+      !Array.isArray(outcome.result) &&
+      typeof (outcome.result as Record<string, unknown>).count === 'number'
+        ? ((outcome.result as Record<string, unknown>).count as number)
+        : undefined
+
+    const resultPayload: Record<string, unknown> = outcome.ok
+      ? {
+          ok: true,
+          durationMs,
+          ...(count !== undefined ? { count } : {})
+        }
       : {
           ok: false,
-          error: sanitizeBridgeError(
-            outcome.error ?? 'Tool execution failed',
-            this.configStore.getCachedDynamicSecrets()
-          )
+          durationMs
         }
 
     try {
-      client.agent.report.after_tool_call(ctx, {
+      client.agent.report.after_tool_call(trace.agentContext, {
         toolCallId: trace.toolCallId,
         toolName,
         result: resultPayload
@@ -1847,49 +1978,77 @@ export class OrcaBotBridge {
     }
   }
 
-  private findActiveReportableRequest(args: Record<string, unknown>): PendingBotRequest | undefined {
+  private findUnambiguousReportableRequest(
+    args: Record<string, unknown>
+  ): PendingBotRequest | undefined {
     const reqId = typeof args['request_id'] === 'string' ? args['request_id'].trim() : ''
     if (reqId) {
       const direct = this.pendingRequests.get(reqId)
-      return direct && !direct.ownerDm && !direct.completed && direct.agentContext
+      return direct &&
+        !direct.ownerDm &&
+        !direct.completed &&
+        !direct.revoked &&
+        direct.agentContext
         ? direct
         : undefined
     }
 
     const convKey =
       typeof args['conversation_key'] === 'string' ? args['conversation_key'].trim() : ''
-    let best: PendingBotRequest | undefined
-    for (const req of this.pendingRequests.values()) {
-      if (
-        req.completed ||
-        req.ownerDm ||
-        req.memberRevoked ||
-        req.unlistedRevoked ||
-        !req.agentContext
-      ) {
-        continue
+    if (convKey) {
+      const matches: PendingBotRequest[] = []
+      for (const req of this.pendingRequests.values()) {
+        if (req.completed || req.revoked) continue
+        if (req.conversationKey === convKey) matches.push(req)
       }
-      if (convKey && req.conversationKey !== convKey) continue
-      if (!best || req.createdAt > best.createdAt) {
-        best = req
+      if (matches.length === 1 && !matches[0].ownerDm && matches[0].agentContext) {
+        return matches[0]
+      }
+      return undefined
+    }
+
+    // Without an explicit correlation key, attribute ONLY if there is strictly ONE active
+    // request across the entire bridge (including owner-dm requests) so concurrent runs
+    // and private sessions can never cross-contaminate each other's activity timeline.
+    const allActive: PendingBotRequest[] = []
+    for (const req of this.pendingRequests.values()) {
+      if (!req.completed && !req.revoked) {
+        allActive.push(req)
       }
     }
-    return best
+    if (allActive.length === 1 && !allActive[0].ownerDm && allActive[0].agentContext) {
+      return allActive[0]
+    }
+    return undefined
   }
 
-  private sanitizeToolPayload(value: unknown): unknown {
-    const secrets = this.configStore.getCachedDynamicSecrets()
-    try {
-      const json = JSON.stringify(value)
-      if (!json) return {}
-      const redacted = redactSecrets(json, secrets)
-      if (redacted.length <= 1200) {
-        return JSON.parse(redacted) as unknown
-      }
-      return { preview: truncateText(redacted, 1000, 'head').text }
-    } catch {
-      return { summary: truncateText(redactSecrets(String(value), secrets), 400, 'head').text }
+  private reportAgentEndOnce(pending: PendingBotRequest): void {
+    if (pending.agentEnded) return
+    pending.agentEnded = true
+    this.reportAgentEventSafe(pending, 'agent_end')
+  }
+
+  private armRequestTimer(pending: PendingBotRequest, timeoutSec: number): void {
+    this.clearRequestTimer(pending)
+    const ms = Math.max(15, timeoutSec) * 1000
+    pending.timer = setTimeout(() => {
+      void this.handleRequestTimeout(pending.requestId, timeoutSec)
+    }, ms)
+    pending.timer.unref?.()
+  }
+
+  private rearmRemainingTimer(pending: PendingBotRequest): void {
+    const remainingMs = pending.createdAt + pending.timeoutMs - Date.now()
+    const timeoutSec = Math.max(15, Math.round(pending.timeoutMs / 1000))
+    if (remainingMs <= 0) {
+      void this.handleRequestTimeout(pending.requestId, timeoutSec)
+      return
     }
+    this.clearRequestTimer(pending)
+    pending.timer = setTimeout(() => {
+      void this.handleRequestTimeout(pending.requestId, timeoutSec)
+    }, remainingMs)
+    pending.timer.unref?.()
   }
 
   private buildAgentContext(pending: PendingBotRequest): TuituiAgentEventContext | undefined {
@@ -2027,7 +2186,7 @@ export class OrcaBotBridge {
   private pruneFinishedRequests(): void {
     const finished: PendingBotRequest[] = []
     for (const req of this.pendingRequests.values()) {
-      if (req.timedOut || req.memberRevoked || req.unlistedRevoked) {
+      if (req.timedOut || req.revoked) {
         finished.push(req)
       }
     }

@@ -140,8 +140,10 @@ export function extractCallbackAction(callback: TuituiInteractiveCallbackMessage
 export function buildBotListCard(
   routes: readonly OrcaBotRouteMeta[],
   currentBotName?: string,
-  defaultBotName?: string
+  defaultBotName?: string,
+  opts?: { allowBindActions?: boolean }
 ): TuituiOutboundInteractiveMessage {
+  const allowBindActions = opts?.allowBindActions !== false
   const visible = routes.slice(0, 10)
   const lines = visible.map((r) => {
     const marks: string[] = []
@@ -159,7 +161,7 @@ export function buildBotListCard(
     return `- **${r.name}**${badge}${desc}`
   })
 
-  const enabledVisible = visible.filter((r) => r.enabled)
+  const enabledVisible = allowBindActions ? visible.filter((r) => r.enabled) : []
   const actions: TuituiInteractiveAction[] = enabledVisible.map((r, idx) => {
     const isCurrent = Boolean(
       currentBotName && r.name.toLowerCase() === currentBotName.toLowerCase()
@@ -192,7 +194,9 @@ export function buildBotListCard(
     ...(actions.length > 0 ? { action: actions } : {}),
     footer: [
       {
-        text: '点击按钮可将当前会话绑定到对应 Bot（仅 Admin 可操作）',
+        text: allowBindActions
+          ? '点击按钮可将当前会话绑定到对应 Bot（仅 Admin 可操作）'
+          : '非白名单群聊仅支持临时提问，请先在 Orca 面板加入白名单后再绑定',
         ts: nowSec()
       }
     ]
@@ -208,18 +212,21 @@ export function buildBotDecisionCard(
   const safeQuestion = cleanCardText(opts.question, 1500, 'head', opts.dynamicSecrets)
   const headerText = opts.botName ? `🤖 ${opts.botName} 请求确认` : '🤖 Bot 请求确认'
 
-  const actions: TuituiInteractiveAction[] = opts.options.slice(0, 10).map((option, idx) => ({
-    text: truncateText(option, 40, 'head').text,
-    name: `bot_choice_${idx}`,
-    value: encodeCardAction({
-      a: 'bot_choice',
-      rid: opts.askId,
-      ck: opts.conversationKey,
-      opt: option
-    }),
-    color: '#FFFFFF',
-    bgcolor: idx === 0 ? '#2563EB' : '#475569'
-  }))
+  const actions: TuituiInteractiveAction[] = opts.options.slice(0, 10).map((option, idx) => {
+    const safeOption = cleanCardText(option, 40, 'head', opts.dynamicSecrets) || `选项 ${idx + 1}`
+    return {
+      text: safeOption,
+      name: `bot_choice_${idx}`,
+      value: encodeCardAction({
+        a: 'bot_choice',
+        rid: opts.askId,
+        ck: opts.conversationKey,
+        opt: String(idx)
+      }),
+      color: '#FFFFFF',
+      bgcolor: idx === 0 ? '#2563EB' : '#475569'
+    }
+  })
 
   return {
     summary: `[Orca Bot] ${truncateText(safeQuestion, 60, 'head').text}`,

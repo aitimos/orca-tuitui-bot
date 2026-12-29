@@ -192,6 +192,23 @@ function hashOpaqueId(raw: string): string {
   return crypto.createHash('sha256').update(raw).digest('hex').slice(0, 10)
 }
 
+function sanitizeEndpointForDiagnostics(
+  rawUrl: string,
+  secrets: readonly string[],
+  piiTokens: readonly string[]
+): string {
+  const trimmed = rawUrl.trim()
+  if (!trimmed) return ''
+  try {
+    const parsed = new URL(trimmed)
+    // Preserve only protocol + host (with optional port) + path, stripping query tokens,
+    // fragments, and embedded basic-auth credentials.
+    return `${parsed.protocol}//${parsed.host}${parsed.pathname}`
+  } catch {
+    return redactDiagnosticsString(trimmed, secrets, piiTokens)
+  }
+}
+
 function redactBindingIdForDiagnostics(binding: ConversationBinding): string {
   return `${binding.kind}:${hashOpaqueId(binding.id)}`
 }
@@ -203,10 +220,25 @@ export class ConfigStore {
   private readonly auditListeners = new Set<(entry: AuditLogEntry) => void>()
   private readonly cachedSecrets = new Set<string>()
   private readonly lastDiscoveryAt = new Map<string, number>()
-  private auditWriteChain: Promise<void> = Promise.resolve()
+  private readonly storageQueues = new Map<string, Promise<void>>()
 
   constructor(orca: ConfigStoreOrcaDeps) {
     this.orca = orca
+  }
+
+  /**
+   * Serializes read-modify-write mutations per storage key so concurrent updates
+   * never overwrite each other.
+   */
+  private runSerialized<T>(storageKey: string, task: () => Promise<T>): Promise<T> {
+    const prev = this.storageQueues.get(storageKey) ?? Promise.resolve()
+    const next = prev.then(task, task)
+    const settled = next.then(
+      () => undefined,
+      () => undefined
+    )
+    this.storageQueues.set(storageKey, settled)
+    return next
   }
 
   // ---------------------------------------------------------------------------
@@ -301,10 +333,6 @@ export class ConfigStore {
       }
     }
     return this.getSettings()
-  }
-
-  onSettingsChanged(listener: (change: { key: string }) => void) {
-    return this.orca.settings.onDidChange(listener)
   }
 
   // ---------------------------------------------------------------------------
@@ -431,37 +459,43 @@ export class ConfigStore {
   async upsertBinding(
     input: Omit<ConversationBinding, 'id' | 'updatedAt'> & { id?: string }
   ): Promise<ConversationBinding[]> {
-    const id = input.id?.trim() || makeBindingId(input.kind, input.targetId, input.teamId)
-    const now = Date.now()
-    const record: ConversationBinding = {
-      id,
-      kind: input.kind,
-      targetId: input.targetId.trim(),
-      ...(input.teamId ? { teamId: input.teamId.trim() } : {}),
-      label: input.label.trim() || input.targetId.trim(),
-      botName: input.botName.trim(),
-      ...(input.autoReplyTeamsPost !== undefined
-        ? { autoReplyTeamsPost: input.autoReplyTeamsPost }
-        : {}),
-      updatedAt: now
-    }
+    return this.runSerialized(STORAGE_KEY_BINDINGS, async () => {
+      const canonicalId = makeBindingId(input.kind, input.targetId, input.teamId)
+      const previousId = input.id?.trim()
+      const now = Date.now()
+      const record: ConversationBinding = {
+        id: canonicalId,
+        kind: input.kind,
+        targetId: input.targetId.trim(),
+        ...(input.teamId ? { teamId: input.teamId.trim() } : {}),
+        label: input.label.trim() || input.targetId.trim(),
+        botName: input.botName.trim(),
+        ...(input.autoReplyTeamsPost !== undefined
+          ? { autoReplyTeamsPost: input.autoReplyTeamsPost }
+          : {}),
+        updatedAt: now
+      }
 
-    const list = await this.listBindings()
-    const idx = list.findIndex((b) => b.id === id)
-    if (idx >= 0) {
-      list[idx] = record
-    } else {
-      list.push(record)
-    }
-    await this.orca.storage.set(STORAGE_KEY_BINDINGS, toJsonValue(list))
-    return list
+      const list = await this.listBindings()
+      // Remove any stale record matched by previousId (when editing target) or canonicalId
+      const filtered = list.filter((b) => {
+        if (b.id === canonicalId) return false
+        if (previousId && previousId !== canonicalId && b.id === previousId) return false
+        return true
+      })
+      filtered.push(record)
+      await this.orca.storage.set(STORAGE_KEY_BINDINGS, toJsonValue(filtered))
+      return filtered
+    })
   }
 
   async removeBinding(id: string): Promise<ConversationBinding[]> {
-    const list = await this.listBindings()
-    const next = list.filter((b) => b.id !== id)
-    await this.orca.storage.set(STORAGE_KEY_BINDINGS, toJsonValue(next))
-    return next
+    return this.runSerialized(STORAGE_KEY_BINDINGS, async () => {
+      const list = await this.listBindings()
+      const next = list.filter((b) => b.id !== id)
+      await this.orca.storage.set(STORAGE_KEY_BINDINGS, toJsonValue(next))
+      return next
+    })
   }
 
   async findBinding(id: string): Promise<ConversationBinding | undefined> {
@@ -474,19 +508,27 @@ export class ConfigStore {
     targetId: string,
     teamId?: string
   ): Promise<ConversationBinding | undefined> {
+    const cleanTarget = targetId.trim()
+    const cleanTeam = teamId?.trim()
     const list = await this.listBindings()
-    const exactId = makeBindingId(kind, targetId, teamId)
-    const exact = list.find((b) => b.id === exactId)
+    const exactId = makeBindingId(kind, cleanTarget, cleanTeam)
+    const exact = list.find(
+      (b) =>
+        b.id === exactId &&
+        b.kind === kind &&
+        b.targetId === cleanTarget &&
+        (!cleanTeam || !b.teamId || b.teamId === cleanTeam)
+    )
     if (exact) return exact
     if (kind === 'channel') {
       return list.find(
         (b) =>
           b.kind === 'channel' &&
-          b.targetId === targetId.trim() &&
-          (!teamId || !b.teamId || b.teamId === teamId.trim())
+          b.targetId === cleanTarget &&
+          (!cleanTeam || !b.teamId || b.teamId === cleanTeam)
       )
     }
-    return undefined
+    return list.find((b) => b.kind === kind && b.targetId === cleanTarget)
   }
 
   // ---------------------------------------------------------------------------
@@ -513,31 +555,35 @@ export class ConfigStore {
   async upsertBotRouteMeta(
     meta: Omit<OrcaBotRouteMeta, 'updatedAt'> & { updatedAt?: number }
   ): Promise<OrcaBotRouteMeta[]> {
-    const name = meta.name.trim()
-    const list = await this.listBotRoutes()
-    const record: OrcaBotRouteMeta = {
-      name,
-      ...(meta.description ? { description: meta.description.trim() } : {}),
-      enabled: Boolean(meta.enabled),
-      webhookPreview: meta.webhookPreview,
-      updatedAt: meta.updatedAt ?? Date.now()
-    }
-    const idx = list.findIndex((r) => r.name.toLowerCase() === name.toLowerCase())
-    if (idx >= 0) {
-      list[idx] = record
-    } else {
-      list.push(record)
-    }
-    await this.orca.storage.set(STORAGE_KEY_BOT_ROUTES, toJsonValue(list))
-    return list
+    return this.runSerialized(STORAGE_KEY_BOT_ROUTES, async () => {
+      const name = meta.name.trim()
+      const list = await this.listBotRoutes()
+      const record: OrcaBotRouteMeta = {
+        name,
+        ...(meta.description ? { description: meta.description.trim() } : {}),
+        enabled: Boolean(meta.enabled),
+        webhookPreview: meta.webhookPreview,
+        updatedAt: meta.updatedAt ?? Date.now()
+      }
+      const idx = list.findIndex((r) => r.name.toLowerCase() === name.toLowerCase())
+      if (idx >= 0) {
+        list[idx] = record
+      } else {
+        list.push(record)
+      }
+      await this.orca.storage.set(STORAGE_KEY_BOT_ROUTES, toJsonValue(list))
+      return list
+    })
   }
 
   async removeBotRouteMeta(name: string): Promise<OrcaBotRouteMeta[]> {
-    const target = name.trim().toLowerCase()
-    const list = await this.listBotRoutes()
-    const next = list.filter((r) => r.name.toLowerCase() !== target)
-    await this.orca.storage.set(STORAGE_KEY_BOT_ROUTES, toJsonValue(next))
-    return next
+    return this.runSerialized(STORAGE_KEY_BOT_ROUTES, async () => {
+      const target = name.trim().toLowerCase()
+      const list = await this.listBotRoutes()
+      const next = list.filter((r) => r.name.toLowerCase() !== target)
+      await this.orca.storage.set(STORAGE_KEY_BOT_ROUTES, toJsonValue(next))
+      return next
+    })
   }
 
   /**
@@ -626,16 +672,18 @@ export class ConfigStore {
   }
 
   async recordRouteVerification(key: string, botName?: string): Promise<RouteVerification[]> {
-    const cleanKey = key.trim()
-    if (!cleanKey) return this.listRouteVerifications()
-    const list = await this.listRouteVerifications()
-    const nowIso = new Date().toISOString()
-    const next: RouteVerification[] = [
-      { key: cleanKey, verifiedAt: nowIso, ...(botName ? { botName } : {}) },
-      ...list.filter((item) => item.key !== cleanKey)
-    ].slice(0, MAX_ROUTE_VERIFICATIONS)
-    await this.orca.storage.set(STORAGE_KEY_ROUTE_VERIFIED, toJsonValue(next))
-    return next
+    return this.runSerialized(STORAGE_KEY_ROUTE_VERIFIED, async () => {
+      const cleanKey = key.trim()
+      if (!cleanKey) return this.listRouteVerifications()
+      const list = await this.listRouteVerifications()
+      const nowIso = new Date().toISOString()
+      const next: RouteVerification[] = [
+        { key: cleanKey, verifiedAt: nowIso, ...(botName ? { botName } : {}) },
+        ...list.filter((item) => item.key !== cleanKey)
+      ].slice(0, MAX_ROUTE_VERIFICATIONS)
+      await this.orca.storage.set(STORAGE_KEY_ROUTE_VERIFIED, toJsonValue(next))
+      return next
+    })
   }
 
   // ---------------------------------------------------------------------------
@@ -665,50 +713,54 @@ export class ConfigStore {
     adminMentioned?: boolean
     now?: number
   }): Promise<DiscoveredTarget[]> {
-    const cleanTarget = input.targetId.trim()
-    const cleanTeam = input.teamId?.trim() || undefined
-    if (!cleanTarget) return this.listDiscoveredTargets()
+    return this.runSerialized(STORAGE_KEY_DISCOVERED_TARGETS, async () => {
+      const cleanTarget = input.targetId.trim()
+      const cleanTeam = input.teamId?.trim() || undefined
+      if (!cleanTarget) return this.listDiscoveredTargets()
 
-    const id = makeDiscoveredTargetId(input.kind, cleanTarget, cleanTeam)
-    const now = input.now ?? Date.now()
-    const prevSeen = this.lastDiscoveryAt.get(id)
-    if (prevSeen !== undefined && now - prevSeen < DISCOVERY_MIN_INTERVAL_MS) {
-      return this.listDiscoveredTargets()
-    }
-    this.lastDiscoveryAt.set(id, now)
+      const id = makeDiscoveredTargetId(input.kind, cleanTarget, cleanTeam)
+      const now = input.now ?? Date.now()
+      const prevSeen = this.lastDiscoveryAt.get(id)
+      if (prevSeen !== undefined && now - prevSeen < DISCOVERY_MIN_INTERVAL_MS) {
+        return this.listDiscoveredTargets()
+      }
+      this.lastDiscoveryAt.set(id, now)
 
-    const list = await this.listDiscoveredTargets()
-    const existing = list.find((item) => item.id === id)
-    const safeName = input.name?.trim()
-      ? truncateText(input.name.trim(), 120, 'head').text
-      : existing?.name
+      const list = await this.listDiscoveredTargets()
+      const existing = list.find((item) => item.id === id)
+      const safeName = input.name?.trim()
+        ? truncateText(input.name.trim(), 120, 'head').text
+        : existing?.name
 
-    const updated: DiscoveredTarget = {
-      id,
-      kind: input.kind,
-      targetId: cleanTarget,
-      ...(cleanTeam ? { teamId: cleanTeam } : {}),
-      ...(safeName ? { name: safeName } : {}),
-      firstSeenAt: existing?.firstSeenAt ?? now,
-      lastSeenAt: now,
-      mentions: (existing?.mentions ?? 0) + 1,
-      ...(existing?.adminMentioned || input.adminMentioned ? { adminMentioned: true } : {})
-    }
+      const updated: DiscoveredTarget = {
+        id,
+        kind: input.kind,
+        targetId: cleanTarget,
+        ...(cleanTeam ? { teamId: cleanTeam } : {}),
+        ...(safeName ? { name: safeName } : {}),
+        firstSeenAt: existing?.firstSeenAt ?? now,
+        lastSeenAt: now,
+        mentions: (existing?.mentions ?? 0) + 1,
+        ...(existing?.adminMentioned || input.adminMentioned ? { adminMentioned: true } : {})
+      }
 
-    const next = [updated, ...list.filter((item) => item.id !== id)]
-      .sort((a, b) => b.lastSeenAt - a.lastSeenAt)
-      .slice(0, MAX_DISCOVERED_TARGETS)
-    await this.orca.storage.set(STORAGE_KEY_DISCOVERED_TARGETS, toJsonValue(next))
-    return next
+      const next = [updated, ...list.filter((item) => item.id !== id)]
+        .sort((a, b) => b.lastSeenAt - a.lastSeenAt)
+        .slice(0, MAX_DISCOVERED_TARGETS)
+      await this.orca.storage.set(STORAGE_KEY_DISCOVERED_TARGETS, toJsonValue(next))
+      return next
+    })
   }
 
   async removeDiscoveredTarget(id: string): Promise<DiscoveredTarget[]> {
-    const cleanId = id.trim()
-    this.lastDiscoveryAt.delete(cleanId)
-    const list = await this.listDiscoveredTargets()
-    const next = list.filter((item) => item.id !== cleanId)
-    await this.orca.storage.set(STORAGE_KEY_DISCOVERED_TARGETS, toJsonValue(next))
-    return next
+    return this.runSerialized(STORAGE_KEY_DISCOVERED_TARGETS, async () => {
+      const cleanId = id.trim()
+      this.lastDiscoveryAt.delete(cleanId)
+      const list = await this.listDiscoveredTargets()
+      const next = list.filter((item) => item.id !== cleanId)
+      await this.orca.storage.set(STORAGE_KEY_DISCOVERED_TARGETS, toJsonValue(next))
+      return next
+    })
   }
 
   // ---------------------------------------------------------------------------
@@ -727,13 +779,15 @@ export class ConfigStore {
   }
 
   async updateSetupMeta(patch: Partial<SetupMetaState>): Promise<SetupMetaState> {
-    const current = await this.getSetupMeta()
-    const next: SetupMetaState = {
-      ...current,
-      ...patch
-    }
-    await this.orca.storage.set(STORAGE_KEY_SETUP, toJsonValue(next))
-    return next
+    return this.runSerialized(STORAGE_KEY_SETUP, async () => {
+      const current = await this.getSetupMeta()
+      const next: SetupMetaState = {
+        ...current,
+        ...patch
+      }
+      await this.orca.storage.set(STORAGE_KEY_SETUP, toJsonValue(next))
+      return next
+    })
   }
 
   // ---------------------------------------------------------------------------
@@ -767,46 +821,48 @@ export class ConfigStore {
     groups?: Record<string, string>
     channels?: Record<string, string>
   }): Promise<DirectoryNameCache> {
-    const current = await this.getDirectoryCache()
-    let changed = false
+    return this.runSerialized(STORAGE_KEY_DIRECTORY_CACHE, async () => {
+      const current = await this.getDirectoryCache()
+      let changed = false
 
-    const mergeBucket = (
-      target: Record<string, string>,
-      entries: Record<string, string> | undefined,
-      lowercaseKey: boolean
-    ): Record<string, string> => {
-      if (!entries) return target
-      const next = { ...target }
-      for (const [rawKey, rawVal] of Object.entries(entries)) {
-        const key = lowercaseKey ? rawKey.trim().toLowerCase() : rawKey.trim()
-        const val = truncateText(rawVal.trim(), 120, 'head').text
-        if (!key || !val) continue
-        if (next[key] !== val) {
-          next[key] = val
-          changed = true
+      const mergeBucket = (
+        target: Record<string, string>,
+        entries: Record<string, string> | undefined,
+        lowercaseKey: boolean
+      ): Record<string, string> => {
+        if (!entries) return target
+        const next = { ...target }
+        for (const [rawKey, rawVal] of Object.entries(entries)) {
+          const key = lowercaseKey ? rawKey.trim().toLowerCase() : rawKey.trim()
+          const val = truncateText(rawVal.trim(), 120, 'head').text
+          if (!key || !val) continue
+          if (next[key] !== val) {
+            next[key] = val
+            changed = true
+          }
         }
-      }
-      const keys = Object.keys(next)
-      if (keys.length > MAX_DIRECTORY_CACHE_PER_BUCKET) {
-        const trimmed: Record<string, string> = {}
-        for (const k of keys.slice(keys.length - MAX_DIRECTORY_CACHE_PER_BUCKET)) {
-          trimmed[k] = next[k]
+        const keys = Object.keys(next)
+        if (keys.length > MAX_DIRECTORY_CACHE_PER_BUCKET) {
+          const trimmed: Record<string, string> = {}
+          for (const k of keys.slice(keys.length - MAX_DIRECTORY_CACHE_PER_BUCKET)) {
+            trimmed[k] = next[k]
+          }
+          return trimmed
         }
-        return trimmed
+        return next
       }
-      return next
-    }
 
-    const updated: DirectoryNameCache = {
-      users: mergeBucket(current.users, patch.users, true),
-      groups: mergeBucket(current.groups, patch.groups, false),
-      channels: mergeBucket(current.channels, patch.channels, false)
-    }
+      const updated: DirectoryNameCache = {
+        users: mergeBucket(current.users, patch.users, true),
+        groups: mergeBucket(current.groups, patch.groups, false),
+        channels: mergeBucket(current.channels, patch.channels, false)
+      }
 
-    if (changed) {
-      await this.orca.storage.set(STORAGE_KEY_DIRECTORY_CACHE, toJsonValue(updated))
-    }
-    return updated
+      if (changed) {
+        await this.orca.storage.set(STORAGE_KEY_DIRECTORY_CACHE, toJsonValue(updated))
+      }
+      return updated
+    })
   }
 
   // ---------------------------------------------------------------------------
@@ -832,7 +888,9 @@ export class ConfigStore {
   }
 
   async clearAuditLogs(): Promise<void> {
-    await this.orca.storage.set(STORAGE_KEY_AUDIT_LOGS, [])
+    await this.runSerialized(STORAGE_KEY_AUDIT_LOGS, async () => {
+      await this.orca.storage.set(STORAGE_KEY_AUDIT_LOGS, [])
+    })
   }
 
   async appendAuditLog(input: AuditLogInput): Promise<AuditLogEntry> {
@@ -854,14 +912,12 @@ export class ConfigStore {
       ...(safeDetail !== undefined ? { detail: safeDetail } : {})
     }
 
-    const writeTask = this.auditWriteChain.then(async () => {
+    await this.runSerialized(STORAGE_KEY_AUDIT_LOGS, async () => {
       const logs = await this.listAuditLogs()
       logs.push(entry)
       const trimmed = logs.length > MAX_AUDIT_LOGS ? logs.slice(logs.length - MAX_AUDIT_LOGS) : logs
       await this.orca.storage.set(STORAGE_KEY_AUDIT_LOGS, toJsonValue(trimmed))
     })
-    this.auditWriteChain = writeTask.catch(() => {})
-    await writeTask
 
     for (const listener of this.auditListeners) {
       try {
@@ -1041,8 +1097,8 @@ export class ConfigStore {
       connectionStatus: meta.connectionStatus,
       hasAppId: settings.appId.length > 0,
       hasAppSecret: hasSecret,
-      apiBaseUrl: settings.apiBaseUrl,
-      wsBaseUrl: settings.wsBaseUrl,
+      apiBaseUrl: sanitizeEndpointForDiagnostics(settings.apiBaseUrl, secrets, piiTokens),
+      wsBaseUrl: sanitizeEndpointForDiagnostics(settings.wsBaseUrl, secrets, piiTokens),
       botProfile: redactedBotProfile,
       accessMode: settings.accessMode,
       groupReplyMode: settings.groupReplyMode,
