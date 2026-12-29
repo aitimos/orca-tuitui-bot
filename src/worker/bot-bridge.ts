@@ -17,7 +17,7 @@ import {
 import { buildBotDecisionCard, buildLockedCard, buildSelfCheckCard } from './cards.js'
 import type { ConfigStore, PersistedConversationRef } from './config-store.js'
 import { formatUserRequestBlock, wrapReferenceContext } from './context-builder.js'
-import { conversationToImTarget, readSafeLocalFile } from './helpers.js'
+import { conversationToImTarget, extractMessageId, readSafeLocalFile } from './helpers.js'
 import { redactSecrets, truncateText } from './redact.js'
 import type { TuituiManager } from './tuitui-manager.js'
 
@@ -353,17 +353,6 @@ export function sanitizeBridgeError(
 
 function toImTarget(ref: Pick<BotConversationRef, 'kind' | 'targetId'>): ToTarget | null {
   return conversationToImTarget(ref.kind, ref.targetId)
-}
-
-function extractMessageId(resp: unknown): string | undefined {
-  if (!resp || typeof resp !== 'object') return undefined
-  const rec = resp as Record<string, unknown>
-  if (typeof rec.msgid === 'string' && rec.msgid.trim()) return rec.msgid.trim()
-  if (rec.data && typeof rec.data === 'object') {
-    const data = rec.data as Record<string, unknown>
-    if (typeof data.msgid === 'string' && data.msgid.trim()) return data.msgid.trim()
-  }
-  return undefined
 }
 
 class NonRetryableWebhookError extends Error {

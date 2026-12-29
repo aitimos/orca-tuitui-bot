@@ -98,14 +98,14 @@ describe('TuituiMcpServer (Streamable HTTP JSON-RPC 2.0)', () => {
         groups: [{ groupId: 'grp_1', name: '核心群' }],
         channels: []
       }),
-      searchUsers: async ({ keyword, allowAnyTarget }) => {
+      searchUsers: async ({ keyword, allowDirectorySearch }) => {
         const all = [
           { account: 'alice', name: '张三', inAllowlist: true },
           { account: 'stranger', name: '路人', inAllowlist: false }
         ]
         return all.filter(
           (u) =>
-            (allowAnyTarget || u.inAllowlist) &&
+            (allowDirectorySearch || u.inAllowlist) &&
             (u.account.includes(keyword) || (u.name?.includes(keyword) ?? false))
         )
       },
@@ -158,7 +158,22 @@ describe('TuituiMcpServer (Streamable HTTP JSON-RPC 2.0)', () => {
       bridgeFail: async (p) => ({ ok: true, ...p }),
       bridgeAsk: async (p) => ({ ok: true, question_id: 'ask_1', conversation_key: p.conversation_key }),
       bridgeNotify: async (p) => ({ ok: true, ...p }),
-      bridgeSendFile: async (p) => ({ ok: true, ...p })
+      bridgeSendFile: async (p) => ({ ok: true, ...p }),
+      requestCreateGroup: async (p) => ({
+        ok: true,
+        status: 'pending_approval',
+        approval_id: 'grp_test_1',
+        group_name: p.name,
+        owner: p.owner,
+        members: p.members
+      }),
+      requestAddGroupMembers: async (p) => ({
+        ok: true,
+        status: 'pending_approval',
+        approval_id: 'grp_test_2',
+        group_id: p.groupId,
+        members: p.members
+      })
     }
 
     const server = new TuituiMcpServer(deps)
@@ -186,7 +201,7 @@ describe('TuituiMcpServer (Streamable HTTP JSON-RPC 2.0)', () => {
       })
       assert.equal(notifRes.status, 202)
 
-      // 3. tools/list -> all 16 tools
+      // 3. tools/list -> all 18 tools
       const listRes = await sendRawHttp({
         port: status.port,
         path: '/mcp',
@@ -194,7 +209,7 @@ describe('TuituiMcpServer (Streamable HTTP JSON-RPC 2.0)', () => {
       })
       assert.equal(listRes.status, 200)
       const listJson = listRes.json as { result: { tools: Array<{ name: string }> } }
-      assert.equal(listJson.result.tools.length, 16)
+      assert.equal(listJson.result.tools.length, 18)
       assert.equal(listJson.result.tools.length, MCP_TOOLS.length)
 
       // 4. tuitui_list_bindings returns bindings + allowlisted accounts/groups
@@ -455,6 +470,91 @@ describe('TuituiMcpServer (Streamable HTTP JSON-RPC 2.0)', () => {
         request_id: 'req_123',
         answer: 'All checks passed!'
       })
+
+      // 8b. allowGroupManagement opens directory search for tuitui_search_users without relaxing send_message
+      settings.allowGroupManagement = true
+      const dirSearchRes = await sendRawHttp({
+        port: status.port,
+        path: '/mcp',
+        body: {
+          jsonrpc: '2.0',
+          id: 71,
+          method: 'tools/call',
+          params: { name: 'tuitui_search_users', arguments: { keyword: 'stranger' } }
+        }
+      })
+      const dirSearchPayload = JSON.parse(
+        (dirSearchRes.json as { result: { content: Array<{ text: string }> } }).result.content[0].text
+      ) as { allowDirectorySearch: boolean; count: number; users: Array<{ account: string; inAllowlist: boolean }> }
+      assert.equal(dirSearchPayload.allowDirectorySearch, true)
+      assert.equal(dirSearchPayload.count, 1)
+      assert.equal(dirSearchPayload.users[0].account, 'stranger')
+      assert.equal(dirSearchPayload.users[0].inAllowlist, false)
+
+      // Sending DM to stranger is STILL forbidden even with allowGroupManagement=true
+      const stillBlockedDm = await sendRawHttp({
+        port: status.port,
+        path: '/mcp',
+        body: {
+          jsonrpc: '2.0',
+          id: 72,
+          method: 'tools/call',
+          params: {
+            name: 'tuitui_send_message',
+            arguments: { targetType: 'account', targetId: 'stranger', text: 'hi' }
+          }
+        }
+      })
+      assert.equal((stillBlockedDm.json as { result: { isError?: boolean } }).result.isError, true)
+
+      // 8c. tuitui_create_group & tuitui_add_group_members dispatch cleanly
+      const createGrpRes = await sendRawHttp({
+        port: status.port,
+        path: '/mcp',
+        body: {
+          jsonrpc: '2.0',
+          id: 73,
+          method: 'tools/call',
+          params: {
+            name: 'tuitui_create_group',
+            arguments: { name: '临时项目群', owner: 'alice', members: ['alice', 'stranger'] }
+          }
+        }
+      })
+      const createGrpJson = createGrpRes.json as {
+        result: { isError?: boolean; content: Array<{ text: string }> }
+      }
+      assert.equal(createGrpJson.result.isError, undefined)
+      const createGrpPayload = JSON.parse(createGrpJson.result.content[0].text) as {
+        status: string
+        approval_id: string
+      }
+      assert.equal(createGrpPayload.status, 'pending_approval')
+      assert.equal(createGrpPayload.approval_id, 'grp_test_1')
+
+      const addMemRes = await sendRawHttp({
+        port: status.port,
+        path: '/mcp',
+        body: {
+          jsonrpc: '2.0',
+          id: 74,
+          method: 'tools/call',
+          params: {
+            name: 'tuitui_add_group_members',
+            arguments: { groupId: 'grp_1', members: ['stranger'] }
+          }
+        }
+      })
+      const addMemJson = addMemRes.json as {
+        result: { isError?: boolean; content: Array<{ text: string }> }
+      }
+      assert.equal(addMemJson.result.isError, undefined)
+      const addMemPayload = JSON.parse(addMemJson.result.content[0].text) as {
+        status: string
+        approval_id: string
+      }
+      assert.equal(addMemPayload.status, 'pending_approval')
+      assert.equal(addMemPayload.approval_id, 'grp_test_2')
 
       // 9. Anti-DNS-rebinding: reject non-localhost Host and Origin headers with 403
       const badHost = await sendRawHttp({

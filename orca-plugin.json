@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "tuitui-bot",
   "name": "Tuitui Bot (Unofficial)",
-  "version": "0.2.8",
+  "version": "0.2.9",
   "description": "Unofficial community plugin bridging Tuitui (推推) with Orca Bots over persistent WebSocket plus a built-in local Tuitui MCP server. Not affiliated with or endorsed by Qihoo 360 or Tuitui. No workspace or terminal access required.",
   "author": {
     "name": "aitimos",
@@ -185,6 +185,13 @@
         "type": "boolean",
         "title": "Owner @bot in Unlisted Groups / Channels",
         "description": "Opt-in: allow Admins to @bot for a one-off answer in non-allowlisted groups or Teams channels without adding them to the allowlist.",
+        "default": false
+      },
+      {
+        "key": "allowGroupManagement",
+        "type": "boolean",
+        "title": "Allow Group Creation & Member Invites (Admin Card Approval)",
+        "description": "Opt-in: enable tuitui_create_group / tuitui_add_group_members MCP tools (always requires an Admin to click Confirm on a private DM card) and allow directory user lookup for selecting colleagues.",
         "default": false
       },
       {

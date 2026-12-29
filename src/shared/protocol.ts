@@ -106,6 +106,12 @@ declare module 'orca' {
       }
       output: PluginStateSnapshot
     }
+    'tuitui.setGroupManagement': {
+      input: {
+        enabled: boolean
+      }
+      output: PluginStateSnapshot
+    }
     'tuitui.searchUsers': {
       input: {
         keyword: string

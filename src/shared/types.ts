@@ -1,4 +1,4 @@
-export const PLUGIN_VERSION = '0.2.8'
+export const PLUGIN_VERSION = '0.2.9'
 
 export type AccessMode = 'allowlist' | 'open'
 
@@ -19,6 +19,7 @@ export interface PluginSettings {
   groupMemberChatIds: string
   groupMemberAllowlist: string
   allowOwnerInUnlistedGroups: boolean
+  allowGroupManagement: boolean
   recentGroupContextLimit: number
   botRequestTimeoutSec: number
   enableAgentReport: boolean
@@ -42,6 +43,7 @@ export const DEFAULT_PLUGIN_SETTINGS: PluginSettings = {
   groupMemberChatIds: '',
   groupMemberAllowlist: '',
   allowOwnerInUnlistedGroups: false,
+  allowGroupManagement: false,
   recentGroupContextLimit: 10,
   botRequestTimeoutSec: 600,
   enableAgentReport: true,
@@ -270,6 +272,7 @@ export interface DiagnosticsBundle {
   accessMode: AccessMode
   groupReplyMode: GroupReplyMode
   allowOwnerInUnlistedGroups: boolean
+  allowGroupManagement: boolean
   adminCount: number
   allowedAccountCount: number
   allowedGroupCount: number
@@ -333,7 +336,7 @@ export interface AccessDecision {
   unlistedGroup?: boolean
 }
 
-export type InteractiveCardActionType = 'bot_choice' | 'bind_bot' | 'self_check'
+export type InteractiveCardActionType = 'bot_choice' | 'bind_bot' | 'self_check' | 'group_approve'
 
 export interface InteractiveCardActionPayload {
   /** Action discriminator. */

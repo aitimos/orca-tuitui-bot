@@ -6,7 +6,11 @@ import type {
   TuituiMessageData
 } from '@qihoo/tuitui-bot-sdk'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { AccessRole, PluginSettings } from '../shared/types.js'
+import type {
+  AccessRole,
+  InteractiveCardActionPayload,
+  PluginSettings
+} from '../shared/types.js'
 import {
   makeDeclineRateLimitKey,
   parseAccessList,
@@ -17,7 +21,7 @@ import type { OrcaBotBridge } from './bot-bridge.js'
 import { buildBotListCard, buildLockedCard, extractCallbackAction } from './cards.js'
 import { makeBindingId, type ConfigStore } from './config-store.js'
 import { buildMessagePrompt, type RecentHistoryItem } from './context-builder.js'
-import { isSelfTuituiEvent, stripLeadingBotMention } from './helpers.js'
+import { extractMessageId, isSelfTuituiEvent, stripLeadingBotMention } from './helpers.js'
 import { redactSecrets, truncateText } from './redact.js'
 import type { TuituiManager } from './tuitui-manager.js'
 
@@ -77,6 +81,11 @@ export interface CommandRouterOptions {
   pairingManager: PairingManager
   tuituiManager: TuituiManager
   botBridge: OrcaBotBridge
+  onGroupApprovalAction?: (
+    payload: InteractiveCardActionPayload,
+    actor: { account: string; name?: string; role: AccessRole },
+    callbackContext?: { toTarget?: ToTarget; messageId?: string }
+  ) => Promise<{ ok: boolean; error?: string }>
   onStateChanged?: () => void | Promise<void>
 }
 
@@ -100,30 +109,6 @@ function formatError(err: unknown, secrets: readonly string[]): string {
 }
 
 type DispatchEmojiOutcome = 'pending' | 'done' | 'cancelled'
-
-function extractMessageIdFromRecord(rec: Record<string, unknown>): string | undefined {
-  if (typeof rec.msgid === 'string' && rec.msgid.trim()) {
-    return rec.msgid.trim()
-  }
-  if (Array.isArray(rec.msgids)) {
-    for (const item of rec.msgids) {
-      if (isRecord(item) && typeof item.msgid === 'string' && item.msgid.trim()) {
-        return item.msgid.trim()
-      }
-    }
-  }
-  return undefined
-}
-
-function extractMessageId(resp: unknown): string | undefined {
-  if (!isRecord(resp)) return undefined
-  const direct = extractMessageIdFromRecord(resp)
-  if (direct) return direct
-  if (isRecord(resp.data)) {
-    return extractMessageIdFromRecord(resp.data)
-  }
-  return undefined
-}
 
 function selectEffectiveGroupWatermark(
   memWatermark: GroupContextWatermark | undefined,
@@ -156,6 +141,7 @@ export class CommandRouter {
   private readonly pairingManager: PairingManager
   private readonly tuituiManager: TuituiManager
   private readonly botBridge: OrcaBotBridge
+  private readonly onGroupApprovalAction?: CommandRouterOptions['onGroupApprovalAction']
   private readonly onStateChanged?: () => void | Promise<void>
   /** Per-(groupId, botName) watermark so consecutive @bot turns inject ONLY incremental new messages. */
   private readonly groupContextWatermarks = new Map<string, GroupContextWatermark>()
@@ -167,6 +153,7 @@ export class CommandRouter {
     this.pairingManager = options.pairingManager
     this.tuituiManager = options.tuituiManager
     this.botBridge = options.botBridge
+    this.onGroupApprovalAction = options.onGroupApprovalAction
     this.onStateChanged = options.onStateChanged
   }
 
@@ -1119,6 +1106,22 @@ export class CommandRouter {
           })
           .catch(() => {})
       }
+      return
+    }
+
+    // 1b. Group Management Approval Card (`group_approve`, Admin-only, never wakes any Bot)
+    // GroupApprovalManager itself records structured audit logs for all decisions and denials.
+    if (payload.a === 'group_approve') {
+      if (!this.onGroupApprovalAction) return
+      await this.onGroupApprovalAction(
+        payload,
+        {
+          account: senderAccount,
+          name: senderName,
+          role: decision.allowed ? decision.role : 'denied'
+        },
+        { toTarget, messageId: cardMsgId }
+      )
       return
     }
 

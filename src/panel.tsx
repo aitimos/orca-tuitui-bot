@@ -1278,6 +1278,21 @@ function renderAccessTab(snapshot: PluginStateSnapshot, busy: string | null) {
                   )
                 }
               />
+              <Switch
+                label="允许 Agent 发起建群 / 拉人（需管理员卡片确认）"
+                checked={snapshot.settings.allowGroupManagement}
+                onChange={(checked) =>
+                  void runAction(
+                    'setGroupManagement',
+                    'access',
+                    () =>
+                      plugin.request('tuitui.setGroupManagement', {
+                        enabled: checked
+                      }),
+                    (next) => applySnapshot(next)
+                  )
+                }
+              />
             </Stack>
           </Collapsible>
         </Stack>

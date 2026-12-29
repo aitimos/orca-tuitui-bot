@@ -1,8 +1,75 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import type { ToTarget, TuituiEventBody, TuituiMessageData } from '@qihoo/tuitui-bot-sdk'
-import type { BotProfile, ConversationKind } from '../shared/types.js'
+import type { BotProfile, ConversationKind, DirectoryUserItem } from '../shared/types.js'
 import { isSensitiveLocalPath } from './redact.js'
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function extractMessageIdFromRecord(rec: Record<string, unknown>): string | undefined {
+  if (typeof rec.msgid === 'string' && rec.msgid.trim()) {
+    return rec.msgid.trim()
+  }
+  if (Array.isArray(rec.msgids)) {
+    for (const item of rec.msgids) {
+      if (isPlainRecord(item) && typeof item.msgid === 'string' && item.msgid.trim()) {
+        return item.msgid.trim()
+      }
+    }
+  }
+  return undefined
+}
+
+/**
+ * Extracts a Tuitui message ID from API responses across flat (`msgid`),
+ * batched (`msgids: [{ msgid }]`), and nested (`data.msgid` / `data.msgids`) shapes.
+ */
+export function extractMessageId(resp: unknown): string | undefined {
+  if (!isPlainRecord(resp)) return undefined
+  const direct = extractMessageIdFromRecord(resp)
+  if (direct) return direct
+  if (isPlainRecord(resp.data)) {
+    return extractMessageIdFromRecord(resp.data)
+  }
+  return undefined
+}
+
+/**
+ * Normalizes a raw Tuitui directory search record into a canonical `DirectoryUserItem`.
+ */
+export function normalizeUserSearchItem(raw: Record<string, unknown>): DirectoryUserItem | null {
+  const accountCandidates = [raw.account, raw.user_account, raw.username, raw.login, raw.uid]
+  const account = accountCandidates
+    .find((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    ?.trim()
+  if (!account) return null
+
+  const nameCandidates = [raw.name, raw.real_name, raw.nickname, raw.display_name, raw.user_name]
+  const name = nameCandidates
+    .find((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    ?.trim()
+
+  let dept: string | undefined
+  if (Array.isArray(raw.dept)) {
+    const joined = raw.dept
+      .map((d) => (typeof d === 'string' ? d.trim() : ''))
+      .filter(Boolean)
+      .join(' / ')
+    if (joined) dept = joined
+  } else if (typeof raw.dept === 'string' && raw.dept.trim()) {
+    dept = raw.dept.trim()
+  } else if (typeof raw.department === 'string' && raw.department.trim()) {
+    dept = raw.department.trim()
+  }
+
+  return {
+    account,
+    ...(name ? { name } : {}),
+    ...(dept ? { dept } : {})
+  }
+}
 
 function escapeRegExp(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')

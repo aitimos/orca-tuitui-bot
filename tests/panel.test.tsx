@@ -79,7 +79,7 @@ function makeSnapshot(overrides?: Partial<PluginStateSnapshot>): PluginStateSnap
       url: 'http://127.0.0.1:19471/mcp',
       port: 19471,
       allowAnyTarget: false,
-      toolCount: 16
+      toolCount: 18
     },
     shortcutSync: {
       synced: true,
@@ -105,7 +105,7 @@ describe('Tuitui Bot panel v0.2.1 (src/panel.tsx)', () => {
 
     const diagnosticsBundle: DiagnosticsBundle = {
       exportedAt: 1_700_000_001_000,
-      pluginVersion: '0.2.8',
+      pluginVersion: '0.2.9',
       connectionStatus: 'connected',
       hasAppId: true,
       hasAppSecret: true,
@@ -115,6 +115,7 @@ describe('Tuitui Bot panel v0.2.1 (src/panel.tsx)', () => {
       accessMode: 'allowlist',
       groupReplyMode: 'in-place',
       allowOwnerInUnlistedGroups: false,
+      allowGroupManagement: false,
       adminCount: 1,
       allowedAccountCount: 1,
       allowedGroupCount: 1,

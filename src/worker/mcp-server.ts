@@ -7,6 +7,7 @@ import {
   type McpServerStatus,
   type PluginSettings
 } from '../shared/types.js'
+import { MAX_GROUP_MANAGE_MEMBERS } from './group-approval.js'
 
 export const DEFAULT_MCP_PORT = 19471
 export const MCP_PROTOCOL_VERSION = '2025-03-26'
@@ -53,7 +54,7 @@ export interface McpServerDeps {
   }>
   searchUsers?: (params: {
     keyword: string
-    allowAnyTarget: boolean
+    allowDirectorySearch: boolean
   }) => Promise<Array<{ account: string; name?: string; dept?: string; inAllowlist: boolean }>>
   isTargetAllowed(
     kind: 'account' | 'group' | 'channel' | 'team',
@@ -114,6 +115,17 @@ export interface McpServerDeps {
     parentId?: string
     tag?: string
   }): Promise<unknown>
+  requestCreateGroup?: (params: {
+    name: string
+    owner?: string
+    members: string[]
+    reason?: string
+  }) => Promise<unknown>
+  requestAddGroupMembers?: (params: {
+    groupId: string
+    members: string[]
+    reason?: string
+  }) => Promise<unknown>
   getTeamsPostChain(params: {
     teamId: string
     channelId: string
@@ -176,7 +188,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'tuitui_search_users',
     description:
-      'Look up Tuitui user accounts by name or account keyword. When mcpAllowAnyTarget is disabled (default), results are strictly restricted to allowlisted accounts so the bot cannot enumerate or message arbitrary directory contacts.',
+      'Look up Tuitui user accounts by name or account keyword. When both mcpAllowAnyTarget and allowGroupManagement are disabled (default), results are restricted to allowlisted accounts. When allowGroupManagement is enabled, non-allowlisted directory colleagues are also returned (marked inAllowlist=false) so they can be selected for Admin-approved group creation or invites; proactive messaging remains strictly restricted to allowlisted accounts.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -641,6 +653,75 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
       required: ['conversation_key', 'file_path'],
       additionalProperties: false
     }
+  },
+
+  // Group Management Tools (2) — always require Admin interactive card approval
+  {
+    name: 'tuitui_create_group',
+    description:
+      'Request creating a new Tuitui group chat. Requires allowGroupManagement to be enabled. Always sends a private interactive confirmation card to Admins and executes only after an Admin clicks Confirm. The group owner (optional; defaults to the first Admin) must be an allowlisted account, while members may include temporary directory colleagues found via tuitui_search_users. Newly created groups are NOT automatically added to allowedGroups.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 100,
+          description: 'Group chat name.'
+        },
+        owner: {
+          type: 'string',
+          minLength: 1,
+          description:
+            'Optional Tuitui account of the group owner (must be in adminAccounts or allowedAccounts; defaults to the first configured Admin).'
+        },
+        members: {
+          type: 'array',
+          minItems: 1,
+          maxItems: MAX_GROUP_MANAGE_MEMBERS,
+          items: { type: 'string', minLength: 1 },
+          description:
+            'List of Tuitui member accounts to include in the new group (use tuitui_search_users to verify exact accounts first).'
+        },
+        reason: {
+          type: 'string',
+          maxLength: 300,
+          description: 'Optional short note shown on the Admin approval card.'
+        }
+      },
+      required: ['name', 'members'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'tuitui_add_group_members',
+    description:
+      'Request inviting one or more colleagues into an existing allowlisted Tuitui group chat. Requires allowGroupManagement to be enabled and the target groupId to be in allowedGroups. Always sends a private interactive confirmation card to Admins and executes only after an Admin clicks Confirm.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        groupId: {
+          type: 'string',
+          minLength: 1,
+          description: 'Target Tuitui group ID (must be in allowedGroups).'
+        },
+        members: {
+          type: 'array',
+          minItems: 1,
+          maxItems: MAX_GROUP_MANAGE_MEMBERS,
+          items: { type: 'string', minLength: 1 },
+          description:
+            'List of Tuitui member accounts to invite (use tuitui_search_users to verify exact accounts first).'
+        },
+        reason: {
+          type: 'string',
+          maxLength: 300,
+          description: 'Optional short note shown on the Admin approval card.'
+        }
+      },
+      required: ['groupId', 'members'],
+      additionalProperties: false
+    }
   }
 ] as const
 
@@ -731,6 +812,29 @@ function requireNonEmptyString(args: Record<string, unknown>, field: string): st
     throw new ToolArgumentError(`Parameter "${field}" must be a non-empty string`)
   }
   return value.trim()
+}
+
+function requireNonEmptyStringArray(
+  args: Record<string, unknown>,
+  field: string,
+  maxItems = MAX_GROUP_MANAGE_MEMBERS
+): string[] {
+  const value = args[field]
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new ToolArgumentError(`Parameter "${field}" must be a non-empty array of strings`)
+  }
+  if (value.length > maxItems) {
+    throw new ToolArgumentError(`Parameter "${field}" must contain at most ${maxItems} items`)
+  }
+  const result: string[] = []
+  for (let i = 0; i < value.length; i++) {
+    const item = value[i]
+    if (typeof item !== 'string' || item.trim().length === 0) {
+      throw new ToolArgumentError(`${field}[${i}] must be a non-empty string`)
+    }
+    result.push(item.trim())
+  }
+  return result
 }
 
 function optionalString(args: Record<string, unknown>, field: string): string | undefined {
@@ -1529,10 +1633,12 @@ export class TuituiMcpServer {
         this.allowAnyTarget = settings.mcpAllowAnyTarget
         this.ensureConnected()
 
+        const allowDirectorySearch =
+          settings.mcpAllowAnyTarget || settings.allowGroupManagement
         const users = this.deps.searchUsers
           ? await this.deps.searchUsers({
               keyword,
-              allowAnyTarget: settings.mcpAllowAnyTarget
+              allowDirectorySearch
             })
           : []
         await this.safeAudit(
@@ -1542,6 +1648,7 @@ export class TuituiMcpServer {
         )
         return {
           allowAnyTarget: settings.mcpAllowAnyTarget,
+          allowDirectorySearch,
           count: users.length,
           users
         }
@@ -1884,6 +1991,54 @@ export class TuituiMcpServer {
         await this.safeAudit(
           'MCP tool: tuitui_bridge_send_file',
           `conversation_key=${conversation_key}`,
+          'info'
+        )
+        return result
+      }
+
+      case 'tuitui_create_group': {
+        const name = requireNonEmptyString(args, 'name')
+        const owner = optionalString(args, 'owner')?.trim() || undefined
+        const members = requireNonEmptyStringArray(args, 'members', MAX_GROUP_MANAGE_MEMBERS)
+        const reason = optionalString(args, 'reason')?.trim() || undefined
+
+        if (!this.deps.requestCreateGroup) {
+          throw new ToolAccessError('Group creation is not supported in this runtime')
+        }
+        this.ensureConnected()
+
+        const result = await this.deps.requestCreateGroup({
+          name,
+          ...(owner ? { owner } : {}),
+          members,
+          ...(reason ? { reason } : {})
+        })
+        await this.safeAudit(
+          'MCP tool: tuitui_create_group',
+          `name=${name} members=${members.length}`,
+          'info'
+        )
+        return result
+      }
+
+      case 'tuitui_add_group_members': {
+        const groupId = requireNonEmptyString(args, 'groupId')
+        const members = requireNonEmptyStringArray(args, 'members', MAX_GROUP_MANAGE_MEMBERS)
+        const reason = optionalString(args, 'reason')?.trim() || undefined
+
+        if (!this.deps.requestAddGroupMembers) {
+          throw new ToolAccessError('Group member invite is not supported in this runtime')
+        }
+        this.ensureConnected()
+
+        const result = await this.deps.requestAddGroupMembers({
+          groupId,
+          members,
+          ...(reason ? { reason } : {})
+        })
+        await this.safeAudit(
+          'MCP tool: tuitui_add_group_members',
+          `groupId=${groupId} members=${members.length}`,
           'info'
         )
         return result

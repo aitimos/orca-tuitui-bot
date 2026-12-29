@@ -6461,7 +6461,7 @@ var init_dist = __esm({
 });
 
 // src/shared/types.ts
-var PLUGIN_VERSION = "0.2.8";
+var PLUGIN_VERSION = "0.2.9";
 var DEFAULT_PLUGIN_SETTINGS = {
   appId: "",
   apiBaseUrl: "https://app.tuitui.cn/robot",
@@ -6477,6 +6477,7 @@ var DEFAULT_PLUGIN_SETTINGS = {
   groupMemberChatIds: "",
   groupMemberAllowlist: "",
   allowOwnerInUnlistedGroups: false,
+  allowGroupManagement: false,
   recentGroupContextLimit: 10,
   botRequestTimeoutSec: 600,
   enableAgentReport: true,
@@ -6666,6 +6667,52 @@ function isSensitiveLocalPath(filePath) {
 }
 
 // src/worker/helpers.ts
+function isPlainRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function extractMessageIdFromRecord(rec) {
+  if (typeof rec.msgid === "string" && rec.msgid.trim()) {
+    return rec.msgid.trim();
+  }
+  if (Array.isArray(rec.msgids)) {
+    for (const item of rec.msgids) {
+      if (isPlainRecord(item) && typeof item.msgid === "string" && item.msgid.trim()) {
+        return item.msgid.trim();
+      }
+    }
+  }
+  return void 0;
+}
+function extractMessageId(resp) {
+  if (!isPlainRecord(resp)) return void 0;
+  const direct = extractMessageIdFromRecord(resp);
+  if (direct) return direct;
+  if (isPlainRecord(resp.data)) {
+    return extractMessageIdFromRecord(resp.data);
+  }
+  return void 0;
+}
+function normalizeUserSearchItem(raw) {
+  const accountCandidates = [raw.account, raw.user_account, raw.username, raw.login, raw.uid];
+  const account = accountCandidates.find((v) => typeof v === "string" && v.trim().length > 0)?.trim();
+  if (!account) return null;
+  const nameCandidates = [raw.name, raw.real_name, raw.nickname, raw.display_name, raw.user_name];
+  const name = nameCandidates.find((v) => typeof v === "string" && v.trim().length > 0)?.trim();
+  let dept;
+  if (Array.isArray(raw.dept)) {
+    const joined = raw.dept.map((d) => typeof d === "string" ? d.trim() : "").filter(Boolean).join(" / ");
+    if (joined) dept = joined;
+  } else if (typeof raw.dept === "string" && raw.dept.trim()) {
+    dept = raw.dept.trim();
+  } else if (typeof raw.department === "string" && raw.department.trim()) {
+    dept = raw.department.trim();
+  }
+  return {
+    account,
+    ...name ? { name } : {},
+    ...dept ? { dept } : {}
+  };
+}
 function escapeRegExp2(literal) {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -7195,7 +7242,8 @@ import crypto2 from "node:crypto";
 var VALID_ACTION_TYPES = /* @__PURE__ */ new Set([
   "bot_choice",
   "bind_bot",
-  "self_check"
+  "self_check",
+  "group_approve"
 ]);
 var ACTION_ALIAS_MAP = {
   bot_answer: "bot_choice",
@@ -7421,6 +7469,96 @@ function buildSelfCheckCard(opts) {
     footer: [
       {
         text: `Probe: ${opts.probeId}`,
+        ts: nowSec()
+      }
+    ]
+  };
+}
+function buildGroupApprovalCard(opts) {
+  const isCreate = opts.action === "create";
+  const safeGroupName = cleanCardText(opts.groupName, 100, "head", opts.dynamicSecrets) || opts.groupId || "\u672A\u547D\u540D\u7FA4\u804A";
+  const safeReason = cleanCardText(opts.reason, 300, "head", opts.dynamicSecrets);
+  const formatMember = (m) => {
+    const safeAcct = cleanCardText(m.account, 80, "head", opts.dynamicSecrets);
+    const safeName = cleanCardText(m.name, 60, "head", opts.dynamicSecrets);
+    const safeDept = cleanCardText(m.dept, 80, "head", opts.dynamicSecrets);
+    const identity = safeName && safeName !== safeAcct ? `${safeName} (${safeAcct})` : safeAcct;
+    const deptPart = safeDept ? ` \xB7 ${safeDept}` : "";
+    const badge = m.inAllowlist ? "[\u767D\u540D\u5355]" : "[\u767D\u540D\u5355\u5916]";
+    return `- ${identity}${deptPart} ${badge}`;
+  };
+  const lines = [];
+  if (isCreate) {
+    lines.push(`**\u7FA4\u540D\u79F0**\uFF1A${safeGroupName}`);
+    if (opts.owner) {
+      const ownerLine = formatMember(opts.owner).replace(/^- /, "");
+      lines.push(`**\u7FA4\u4E3B**\uFF1A${ownerLine}`);
+    }
+  } else {
+    lines.push(`**\u76EE\u6807\u7FA4**\uFF1A${safeGroupName}${opts.groupId ? ` (\`${opts.groupId}\`)` : ""}`);
+  }
+  const externalCount = opts.members.filter((m) => !m.inAllowlist).length;
+  lines.push(
+    `**${isCreate ? "\u521D\u59CB\u6210\u5458" : "\u5F85\u62C9\u5165\u6210\u5458"}**\uFF08\u5171 ${opts.members.length} \u4EBA${externalCount > 0 ? `\uFF0C\u542B ${externalCount} \u540D\u767D\u540D\u5355\u5916\u540C\u4E8B` : "\uFF0C\u5168\u90E8\u5728\u767D\u540D\u5355\u5185"}\uFF09\uFF1A`
+  );
+  for (const member of opts.members) {
+    lines.push(formatMember(member));
+  }
+  if (safeReason) {
+    lines.push("", `**\u5907\u6CE8**\uFF1A${safeReason}`);
+  }
+  if (!isCreate && opts.wholeGroupReadOnlyWarning) {
+    lines.push(
+      "",
+      "\u26A0\uFE0F **\u5B89\u5168\u63D0\u9192**\uFF1A\u8BE5\u7FA4\u5DF2\u5F00\u542F\u300C\u5168\u5458\u53EA\u8BFB `@bot`\u300D\uFF0C\u65B0\u62C9\u5165\u7684\u6210\u5458\u8FDB\u7FA4\u540E\u5C06\u81EA\u52A8\u83B7\u5F97\u672C\u7FA4\u53EA\u8BFB\u63D0\u95EE\u6743\u9650\u3002"
+    );
+  }
+  if (isCreate) {
+    lines.push("", "\u2139\uFE0F \u5EFA\u7FA4\u6210\u529F\u540E**\u4E0D\u4F1A**\u81EA\u52A8\u52A0\u5165\u767D\u540D\u5355\uFF0C\u5982\u9700\u673A\u5668\u4EBA\u670D\u52A1\u8BF7\u540E\u7EED\u5728\u9762\u677F\u624B\u52A8\u6388\u6743\u3002");
+  }
+  const ttlMin = Math.max(1, Math.round(opts.expiresInSec / 60));
+  const headText = isCreate ? "\u{1F465} \u5EFA\u7FA4\u5BA1\u6279\u786E\u8BA4" : "\u2795 \u7FA4\u804A\u62C9\u4EBA\u5BA1\u6279\u786E\u8BA4";
+  const confirmText = isCreate ? "\u786E\u8BA4\u5EFA\u7FA4" : "\u786E\u8BA4\u62C9\u4EBA";
+  return {
+    summary: `[Orca] ${isCreate ? "\u5EFA\u7FA4\u5BA1\u6279" : "\u62C9\u4EBA\u5BA1\u6279"}\uFF1A${safeGroupName} (${opts.members.length}\u4EBA)`,
+    head: {
+      text: headText,
+      bgcolor: externalCount > 0 ? "#D97706" : "#2563EB",
+      tcolor: "#FFFFFF"
+    },
+    body: {
+      title: isCreate ? `\u8BF7\u6C42\u521B\u5EFA\u7FA4\u804A\u300C${safeGroupName}\u300D` : `\u8BF7\u6C42\u5411\u300C${safeGroupName}\u300D\u62C9\u5165 ${opts.members.length} \u540D\u6210\u5458`,
+      content: lines.join("\n")
+    },
+    action: [
+      {
+        text: confirmText,
+        name: "group_approve_confirm",
+        value: encodeCardAction({
+          a: "group_approve",
+          rid: opts.approvalId,
+          opt: "approve"
+        }),
+        color: "#FFFFFF",
+        bgcolor: "#10B981",
+        bordercolor: "#10B981"
+      },
+      {
+        text: "\u62D2\u7EDD",
+        name: "group_approve_reject",
+        value: encodeCardAction({
+          a: "group_approve",
+          rid: opts.approvalId,
+          opt: "reject"
+        }),
+        color: "#FFFFFF",
+        bgcolor: "#EF4444",
+        bordercolor: "#EF4444"
+      }
+    ],
+    footer: [
+      {
+        text: `\u4EC5 Admin \u53EF\u5BA1\u6279 \xB7 ${ttlMin} \u5206\u949F\u5185\u6709\u6548 \xB7 ID: ${opts.approvalId}`,
         ts: nowSec()
       }
     ]
@@ -7937,16 +8075,6 @@ function sanitizeBridgeError(err, dynamicSecrets) {
 }
 function toImTarget(ref) {
   return conversationToImTarget(ref.kind, ref.targetId);
-}
-function extractMessageId(resp) {
-  if (!resp || typeof resp !== "object") return void 0;
-  const rec = resp;
-  if (typeof rec.msgid === "string" && rec.msgid.trim()) return rec.msgid.trim();
-  if (rec.data && typeof rec.data === "object") {
-    const data = rec.data;
-    if (typeof data.msgid === "string" && data.msgid.trim()) return data.msgid.trim();
-  }
-  return void 0;
 }
 var NonRetryableWebhookError = class extends Error {
   constructor(message) {
@@ -9854,6 +9982,11 @@ var ConfigStore = class {
         "allowOwnerInUnlistedGroups",
         DEFAULT_PLUGIN_SETTINGS.allowOwnerInUnlistedGroups
       ),
+      allowGroupManagement: readBoolean(
+        raw,
+        "allowGroupManagement",
+        DEFAULT_PLUGIN_SETTINGS.allowGroupManagement
+      ),
       recentGroupContextLimit: clampInt(
         raw.recentGroupContextLimit,
         DEFAULT_PLUGIN_SETTINGS.recentGroupContextLimit,
@@ -10577,6 +10710,7 @@ var ConfigStore = class {
       accessMode: settings.accessMode,
       groupReplyMode: settings.groupReplyMode,
       allowOwnerInUnlistedGroups: settings.allowOwnerInUnlistedGroups,
+      allowGroupManagement: settings.allowGroupManagement,
       adminCount: adminList.length,
       allowedAccountCount: allowedAccountList.length,
       allowedGroupCount: allowedGroupList.length,
@@ -10761,28 +10895,6 @@ function formatError(err, secrets) {
   const raw = err instanceof Error ? err.message || err.name : String(err);
   return truncateText(redactSecrets(raw, secrets), 300, "head").text;
 }
-function extractMessageIdFromRecord(rec) {
-  if (typeof rec.msgid === "string" && rec.msgid.trim()) {
-    return rec.msgid.trim();
-  }
-  if (Array.isArray(rec.msgids)) {
-    for (const item of rec.msgids) {
-      if (isRecord2(item) && typeof item.msgid === "string" && item.msgid.trim()) {
-        return item.msgid.trim();
-      }
-    }
-  }
-  return void 0;
-}
-function extractMessageId2(resp) {
-  if (!isRecord2(resp)) return void 0;
-  const direct = extractMessageIdFromRecord(resp);
-  if (direct) return direct;
-  if (isRecord2(resp.data)) {
-    return extractMessageIdFromRecord(resp.data);
-  }
-  return void 0;
-}
 function selectEffectiveGroupWatermark(memWatermark, persistedWatermark, annotated) {
   if (!memWatermark) return persistedWatermark;
   if (!persistedWatermark) return memWatermark;
@@ -10806,6 +10918,7 @@ var CommandRouter = class {
   pairingManager;
   tuituiManager;
   botBridge;
+  onGroupApprovalAction;
   onStateChanged;
   /** Per-(groupId, botName) watermark so consecutive @bot turns inject ONLY incremental new messages. */
   groupContextWatermarks = /* @__PURE__ */ new Map();
@@ -10816,6 +10929,7 @@ var CommandRouter = class {
     this.pairingManager = options.pairingManager;
     this.tuituiManager = options.tuituiManager;
     this.botBridge = options.botBridge;
+    this.onGroupApprovalAction = options.onGroupApprovalAction;
     this.onStateChanged = options.onStateChanged;
   }
   async handleEvent(body) {
@@ -11225,7 +11339,7 @@ var CommandRouter = class {
       replyText,
       ctx.ownerDmSilent ? void 0 : ctx.messageId
     );
-    const replyMsgId = !ctx.ownerDmSilent ? extractMessageId2(replyResp) : void 0;
+    const replyMsgId = !ctx.ownerDmSilent ? extractMessageId(replyResp) : void 0;
     const clearMsgId = replyMsgId ?? ctx.messageId;
     const clearedAt = Math.max(ctx.eventTimestampMs ?? 0, Date.now());
     await this.configStore.saveContextReset({
@@ -11578,6 +11692,19 @@ ${disclaimer}`;
       }
       return;
     }
+    if (payload.a === "group_approve") {
+      if (!this.onGroupApprovalAction) return;
+      await this.onGroupApprovalAction(
+        payload,
+        {
+          account: senderAccount,
+          name: senderName,
+          role: decision.allowed ? decision.role : "denied"
+        },
+        { toTarget, messageId: cardMsgId }
+      );
+      return;
+    }
     if (!decision.allowed || !this.accessControl.canPerform(decision.role, "card_action")) {
       await this.configStore.appendAuditLog({
         level: "warn",
@@ -11738,6 +11865,683 @@ ${disclaimer}`;
   }
 };
 
+// src/worker/group-approval.ts
+import crypto4 from "node:crypto";
+var DEFAULT_GROUP_APPROVAL_TTL_MS = 5 * 60 * 1e3;
+var MAX_GROUP_MANAGE_MEMBERS = 20;
+var MAX_GROUP_CREATES_PER_HOUR = 5;
+var MAX_GROUP_CREATES_PER_DAY = 80;
+var MAX_PENDING_GROUP_APPROVALS = 20;
+var MAX_APPROVAL_ADMIN_RECIPIENTS = 5;
+var MAX_DIRECTORY_LOOKUPS_PER_APPROVAL = 10;
+var ONE_HOUR_MS = 60 * 60 * 1e3;
+var ONE_DAY_MS = 24 * ONE_HOUR_MS;
+function createForbiddenError(message) {
+  const err = new Error(message);
+  err.code = "forbidden";
+  return err;
+}
+function createInvalidError(message) {
+  const err = new Error(message);
+  err.code = "invalid_params";
+  return err;
+}
+function deduplicateAccounts(rawAccounts) {
+  const seen = /* @__PURE__ */ new Set();
+  const result = [];
+  for (const raw of rawAccounts) {
+    const trimmed = typeof raw === "string" ? raw.trim() : "";
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    result.push(trimmed);
+  }
+  return result;
+}
+var GroupApprovalManager = class {
+  configStore;
+  tuituiManager;
+  ttlMs;
+  maxMembers;
+  maxCreatesPerHour;
+  maxCreatesPerDay;
+  now;
+  onStateChanged;
+  pending = /* @__PURE__ */ new Map();
+  createTimestamps = [];
+  constructor(options) {
+    this.configStore = options.configStore;
+    this.tuituiManager = options.tuituiManager;
+    this.ttlMs = Math.max(100, options.ttlMs ?? DEFAULT_GROUP_APPROVAL_TTL_MS);
+    this.maxMembers = Math.max(1, Math.min(100, options.maxMembers ?? MAX_GROUP_MANAGE_MEMBERS));
+    this.maxCreatesPerHour = Math.max(1, options.maxCreatesPerHour ?? MAX_GROUP_CREATES_PER_HOUR);
+    this.maxCreatesPerDay = Math.max(1, options.maxCreatesPerDay ?? MAX_GROUP_CREATES_PER_DAY);
+    this.now = options.now ?? (() => Date.now());
+    this.onStateChanged = options.onStateChanged;
+  }
+  getPendingCount() {
+    return this.pending.size;
+  }
+  dispose() {
+    for (const item of this.pending.values()) {
+      clearTimeout(item.timer);
+    }
+    this.pending.clear();
+  }
+  /**
+   * Cancels and locks any pending approval cards that are no longer permitted
+   * after a settings or allowlist change (mirroring `closeRevokedScopedRequests`).
+   */
+  async reconcileWithSettings(settings) {
+    if (this.pending.size === 0) return 0;
+    const effective = settings ?? await this.configStore.getSettings();
+    const admins = parseAccessList(effective.adminAccounts);
+    const allowlistedMap = this.getAllowlistedAccountMap(effective);
+    const allowedGroups = new Set(parseAccessList(effective.allowedGroups));
+    const toCancel = [];
+    for (const entry of this.pending.values()) {
+      const revocationReason = this.getRevocationReason(entry, effective, admins, allowlistedMap, allowedGroups);
+      if (revocationReason) {
+        toCancel.push({ entry, reason: revocationReason });
+      }
+    }
+    if (toCancel.length === 0) return 0;
+    for (const { entry, reason } of toCancel) {
+      if (!this.pending.delete(entry.id)) continue;
+      clearTimeout(entry.timer);
+      const headTitle = entry.action === "create" ? "\u{1F465} \u5EFA\u7FA4\u5BA1\u6279" : "\u2795 \u7FA4\u804A\u62C9\u4EBA\u5BA1\u6279";
+      await this.configStore.appendAuditLog({
+        level: "warn",
+        category: "auth",
+        message: `Revoked pending group ${entry.action} approval "${entry.groupName}" (${entry.id}): ${reason}`
+      }).catch(() => {
+      });
+      await this.lockAllCards(
+        entry,
+        void 0,
+        buildLockedCard(headTitle, "\u{1F6AB} \u5BA1\u6279\u5DF2\u968F\u7B56\u7565\u53D8\u66F4\u81EA\u52A8\u64A4\u9500", `\u539F\u56E0\uFF1A${reason}`)
+      );
+    }
+    await this.onStateChanged?.();
+    return toCancel.length;
+  }
+  async requestCreateGroup(params) {
+    const settings = await this.configStore.getSettings();
+    this.assertGroupManagementEnabled(settings);
+    this.assertNotOwnerDmBlocked(settings);
+    const admins = parseAccessList(settings.adminAccounts);
+    if (admins.length === 0) {
+      throw createForbiddenError(
+        "No adminAccounts configured: at least one Admin is required to approve group creation"
+      );
+    }
+    const name = params.name.trim();
+    if (!name) {
+      throw createInvalidError("Group name must be a non-empty string");
+    }
+    if (name.length > 100) {
+      throw createInvalidError("Group name must be 100 characters or fewer");
+    }
+    const members = deduplicateAccounts(params.members);
+    if (members.length === 0) {
+      throw createInvalidError("At least one member account is required");
+    }
+    if (members.length > this.maxMembers) {
+      throw createInvalidError(
+        `Too many members (${members.length}); local safety limit is ${this.maxMembers} members per request`
+      );
+    }
+    const allowlistedMap = this.getAllowlistedAccountMap(settings);
+    const rawOwner = params.owner?.trim() || admins[0];
+    const canonicalOwner = allowlistedMap.get(rawOwner.toLowerCase());
+    if (!canonicalOwner) {
+      throw createForbiddenError(
+        `Group owner "${rawOwner}" must be an allowlisted account (adminAccounts or allowedAccounts)`
+      );
+    }
+    this.assertCreateRateLimit();
+    this.assertPendingCapacity();
+    const client = this.tuituiManager.getClient();
+    if (!client?.group?.create) {
+      throw new Error("Tuitui client is not connected or group.create is unavailable");
+    }
+    const profiles = await this.resolveMemberProfiles(
+      [canonicalOwner, ...members],
+      allowlistedMap
+    );
+    const ownerDisplay = profiles.get(canonicalOwner.toLowerCase()) ?? {
+      account: canonicalOwner,
+      inAllowlist: true
+    };
+    const memberDisplays = members.map(
+      (acct) => profiles.get(acct.toLowerCase()) ?? {
+        account: allowlistedMap.get(acct.toLowerCase()) ?? acct,
+        inAllowlist: allowlistedMap.has(acct.toLowerCase())
+      }
+    );
+    return this.createAndDispatchApproval({
+      action: "create",
+      groupName: name,
+      owner: ownerDisplay,
+      members: memberDisplays,
+      reason: params.reason?.trim() || void 0,
+      wholeGroupReadOnlyWarning: false,
+      admins
+    });
+  }
+  async requestAddGroupMembers(params) {
+    const settings = await this.configStore.getSettings();
+    this.assertGroupManagementEnabled(settings);
+    this.assertNotOwnerDmBlocked(settings);
+    const admins = parseAccessList(settings.adminAccounts);
+    if (admins.length === 0) {
+      throw createForbiddenError(
+        "No adminAccounts configured: at least one Admin is required to approve group member invites"
+      );
+    }
+    const groupId = params.groupId.trim();
+    if (!groupId) {
+      throw createInvalidError("groupId must be a non-empty string");
+    }
+    if (!settings.mcpAllowAnyTarget && !parseAccessList(settings.allowedGroups).includes(groupId)) {
+      throw createForbiddenError(
+        `Group "${groupId}" is not in allowedGroups (add it to the allowlist before inviting members)`
+      );
+    }
+    const members = deduplicateAccounts(params.members);
+    if (members.length === 0) {
+      throw createInvalidError("At least one member account is required");
+    }
+    if (members.length > this.maxMembers) {
+      throw createInvalidError(
+        `Too many members (${members.length}); local safety limit is ${this.maxMembers} members per request`
+      );
+    }
+    this.assertPendingCapacity();
+    const client = this.tuituiManager.getClient();
+    if (!client?.group?.memberAdd) {
+      throw new Error("Tuitui client is not connected or group.memberAdd is unavailable");
+    }
+    const [cache, bindings] = await Promise.all([
+      this.configStore.getDirectoryCache(),
+      this.configStore.listBindings()
+    ]);
+    const boundLabel = bindings.find((b) => b.kind === "group" && b.targetId === groupId)?.label;
+    const groupName = cache.groups[groupId] || boundLabel || groupId;
+    const allowlistedMap = this.getAllowlistedAccountMap(settings);
+    const profiles = await this.resolveMemberProfiles(members, allowlistedMap);
+    const memberDisplays = members.map(
+      (acct) => profiles.get(acct.toLowerCase()) ?? {
+        account: allowlistedMap.get(acct.toLowerCase()) ?? acct,
+        inAllowlist: allowlistedMap.has(acct.toLowerCase())
+      }
+    );
+    const wholeGroupReadOnlyWarning = settings.groupReplyMode === "in-place" && effectiveGroupMemberChatIds(settings).includes(groupId);
+    return this.createAndDispatchApproval({
+      action: "add_members",
+      groupName,
+      groupId,
+      members: memberDisplays,
+      reason: params.reason?.trim() || void 0,
+      wholeGroupReadOnlyWarning,
+      admins
+    });
+  }
+  async handleApprovalAction(payload, actor, callbackContext) {
+    if (actor.role !== "admin") {
+      await this.configStore.appendAuditLog({
+        level: "warn",
+        category: "auth",
+        actor: actor.account,
+        message: `Denied group_approve card click from non-admin role "${actor.role}"`
+      }).catch(() => {
+      });
+      return { ok: false, error: "Only Admins may approve or reject group management requests" };
+    }
+    const approvalId = payload.rid?.trim() ?? "";
+    if (!approvalId) {
+      await this.configStore.appendAuditLog({
+        level: "warn",
+        category: "card",
+        actor: actor.account,
+        message: "Ignored group_approve card click with missing approval ID"
+      }).catch(() => {
+      });
+      return { ok: false, error: "Missing approval ID" };
+    }
+    if (payload.opt !== "approve" && payload.opt !== "reject") {
+      await this.configStore.appendAuditLog({
+        level: "warn",
+        category: "card",
+        actor: actor.account,
+        message: `Ignored group_approve card click with unknown option "${payload.opt ?? ""}" (${approvalId})`
+      }).catch(() => {
+      });
+      return { ok: false, error: `Unknown approval option "${payload.opt ?? ""}"` };
+    }
+    const entry = this.pending.get(approvalId);
+    if (!entry) {
+      if (callbackContext?.toTarget && callbackContext.messageId) {
+        await this.tuituiManager.modifyInteractive(
+          callbackContext.toTarget,
+          callbackContext.messageId,
+          buildLockedCard("\u{1F465} \u7FA4\u7BA1\u7406\u5BA1\u6279\u5DF2\u5931\u6548", "\u8BE5\u5BA1\u6279\u5DF2\u5904\u7406\u6216\u5DF2\u8FC7\u671F")
+        ).catch(() => {
+        });
+      }
+      return { ok: false, status: "expired", error: "Approval request not found or already handled" };
+    }
+    this.pending.delete(approvalId);
+    clearTimeout(entry.timer);
+    const secrets = await this.configStore.getAllDynamicSecrets();
+    const safeGroupName = redactSecrets(entry.groupName, secrets);
+    const actorDisplay = redactSecrets(
+      actor.name && actor.name !== actor.account ? `${actor.name} (${actor.account})` : actor.account,
+      secrets
+    );
+    const headTitle = entry.action === "create" ? "\u{1F465} \u5EFA\u7FA4\u5BA1\u6279" : "\u2795 \u7FA4\u804A\u62C9\u4EBA\u5BA1\u6279";
+    if (payload.opt === "reject") {
+      await this.configStore.appendAuditLog({
+        level: "info",
+        category: "card",
+        actor: actor.account,
+        message: `Rejected group ${entry.action} request "${safeGroupName}" (${approvalId})`,
+        detail: `members=${entry.members.map((m) => m.account).join(", ")}`
+      }).catch(() => {
+      });
+      await this.lockAllCards(
+        entry,
+        callbackContext,
+        buildLockedCard(
+          headTitle,
+          `\u{1F6AB} \u5DF2\u7531 ${actorDisplay} \u62D2\u7EDD`,
+          `${entry.action === "create" ? "\u5EFA\u7FA4" : "\u62C9\u4EBA"}\u8BF7\u6C42\u5DF2\u53D6\u6D88\uFF1A${safeGroupName}`
+        )
+      );
+      await this.onStateChanged?.();
+      return { ok: true, status: "rejected" };
+    }
+    try {
+      const settings = await this.configStore.getSettings();
+      this.assertGroupManagementEnabled(settings);
+      this.assertNotOwnerDmBlocked(settings);
+      if (entry.action === "create") {
+        this.assertCreateRateLimit();
+        const allowlistedMap = this.getAllowlistedAccountMap(settings);
+        const ownerAcct = entry.owner?.account ?? "";
+        if (!ownerAcct || !allowlistedMap.has(ownerAcct.toLowerCase())) {
+          throw createForbiddenError(
+            `Group owner "${ownerAcct}" is no longer in the account allowlist`
+          );
+        }
+      } else if (entry.groupId && !settings.mcpAllowAnyTarget && !parseAccessList(settings.allowedGroups).includes(entry.groupId)) {
+        throw createForbiddenError(
+          `Group "${entry.groupId}" is no longer in allowedGroups`
+        );
+      }
+      const client = this.tuituiManager.getClient();
+      if (!client?.group) {
+        throw new Error("Tuitui client is not connected");
+      }
+      if (entry.action === "create") {
+        const memberAccounts2 = entry.members.map((m) => m.account);
+        const created = await client.group.create({
+          name: entry.groupName,
+          owner: entry.owner.account,
+          members: memberAccounts2
+        });
+        const createdGroupId = String(created.group_id).trim();
+        this.recordCreateTimestamp();
+        if (createdGroupId) {
+          await this.configStore.rememberDirectoryNames({ groups: { [createdGroupId]: entry.groupName } }).catch(() => {
+          });
+        }
+        await this.configStore.appendAuditLog({
+          level: "info",
+          category: "card",
+          actor: actor.account,
+          conversationId: createdGroupId ? `group:${createdGroupId}` : void 0,
+          message: `Approved and created group "${safeGroupName}" (${createdGroupId})`,
+          detail: `owner=${entry.owner.account} members=${memberAccounts2.join(", ")}`
+        }).catch(() => {
+        });
+        const detailText2 = [
+          `**\u7FA4\u540D\u79F0**\uFF1A${safeGroupName}`,
+          `**\u7FA4 ID**\uFF1A\`${createdGroupId}\``,
+          `**\u7FA4\u4E3B**\uFF1A${entry.owner.account}`,
+          `**\u6210\u5458**\uFF08${memberAccounts2.length}\u4EBA\uFF09\uFF1A${memberAccounts2.join(", ")}`,
+          "",
+          "\u2139\uFE0F \u8BE5\u7FA4\u672A\u81EA\u52A8\u52A0\u5165\u767D\u540D\u5355\uFF0C\u5982\u9700\u673A\u5668\u4EBA\u670D\u52A1\u8BF7\u5728\u9762\u677F\u624B\u52A8\u6DFB\u52A0\u3002"
+        ].join("\n");
+        const lockedAny2 = await this.lockAllCards(
+          entry,
+          callbackContext,
+          buildLockedCard(headTitle, `\u2705 \u5DF2\u7531 ${actorDisplay} \u6279\u51C6\u5E76\u5EFA\u7FA4\u6210\u529F`, detailText2)
+        );
+        if (!lockedAny2 && actor.account) {
+          await this.tuituiManager.sendMarkdownOrAttachment(
+            { accounts: [actor.account] },
+            `\u2705 \u5EFA\u7FA4\u6210\u529F\uFF1A**${safeGroupName}**\uFF08\u7FA4 ID: \`${createdGroupId}\`\uFF09`
+          ).catch(() => {
+          });
+        }
+        await this.onStateChanged?.();
+        return { ok: true, status: "approved", group_id: createdGroupId };
+      }
+      const memberAccounts = entry.members.map((m) => m.account);
+      await client.group.memberAdd(entry.groupId, memberAccounts);
+      await this.configStore.appendAuditLog({
+        level: "info",
+        category: "card",
+        actor: actor.account,
+        conversationId: `group:${entry.groupId}`,
+        message: `Approved and added ${memberAccounts.length} member(s) to group "${safeGroupName}"`,
+        detail: `groupId=${entry.groupId} members=${memberAccounts.join(", ")}`
+      }).catch(() => {
+      });
+      const detailText = [
+        `**\u76EE\u6807\u7FA4**\uFF1A${safeGroupName} (\`${entry.groupId}\`)`,
+        `**\u5DF2\u62C9\u5165**\uFF08${memberAccounts.length}\u4EBA\uFF09\uFF1A${memberAccounts.join(", ")}`
+      ].join("\n");
+      const lockedAny = await this.lockAllCards(
+        entry,
+        callbackContext,
+        buildLockedCard(headTitle, `\u2705 \u5DF2\u7531 ${actorDisplay} \u6279\u51C6\u5E76\u5B8C\u6210\u62C9\u4EBA`, detailText)
+      );
+      if (!lockedAny && actor.account) {
+        await this.tuituiManager.sendMarkdownOrAttachment(
+          { accounts: [actor.account] },
+          `\u2705 \u5DF2\u5411\u7FA4 **${safeGroupName}**\uFF08\`${entry.groupId}\`\uFF09\u62C9\u5165 ${memberAccounts.length} \u540D\u6210\u5458\uFF1A${memberAccounts.join(", ")}`
+        ).catch(() => {
+        });
+      }
+      await this.onStateChanged?.();
+      return { ok: true, status: "approved", group_id: entry.groupId };
+    } catch (err) {
+      const safeErr = redactSecrets(
+        err instanceof Error ? err.message : String(err),
+        secrets
+      );
+      await this.configStore.appendAuditLog({
+        level: "error",
+        category: "card",
+        actor: actor.account,
+        message: `Group ${entry.action} execution failed after approval (${approvalId}): ${safeErr}`
+      }).catch(() => {
+      });
+      await this.lockAllCards(
+        entry,
+        callbackContext,
+        buildLockedCard(headTitle, "\u274C \u6279\u51C6\u540E\u6267\u884C\u5931\u8D25", `\u539F\u56E0\uFF1A${safeErr}`)
+      );
+      await this.onStateChanged?.();
+      return { ok: false, status: "failed", error: safeErr };
+    }
+  }
+  // ---------------------------------------------------------------------------
+  // Internals
+  // ---------------------------------------------------------------------------
+  getRevocationReason(entry, settings, admins, allowlistedMap, allowedGroups) {
+    if (!settings.allowGroupManagement) {
+      return "\u7FA4\u7BA1\u7406\u5BA1\u6279\u5F00\u5173\u5DF2\u5173\u95ED";
+    }
+    if (settings.groupReplyMode === "owner-dm" && !settings.mcpAllowAnyTarget) {
+      return "\u5DF2\u5207\u6362\u81F3 owner-dm \u79C1\u4FE1\u56DE\u590D\u6A21\u5F0F";
+    }
+    if (admins.length === 0) {
+      return "\u5DF2\u65E0\u53EF\u7528\u7684 Admin \u8D26\u53F7";
+    }
+    if (entry.action === "create") {
+      const ownerAcct = entry.owner?.account ?? "";
+      if (!ownerAcct || !allowlistedMap.has(ownerAcct.toLowerCase())) {
+        return `\u7FA4\u4E3B ${ownerAcct} \u5DF2\u4E0D\u5728\u8D26\u53F7\u767D\u540D\u5355\u5185`;
+      }
+    } else if (entry.groupId && !settings.mcpAllowAnyTarget && !allowedGroups.has(entry.groupId)) {
+      return `\u76EE\u6807\u7FA4 ${entry.groupId} \u5DF2\u79FB\u51FA\u7FA4\u767D\u540D\u5355`;
+    }
+    return null;
+  }
+  assertGroupManagementEnabled(settings) {
+    if (!settings.allowGroupManagement) {
+      throw createForbiddenError(
+        'Group management is disabled (enable "Allow Group Creation & Member Invites" in Tuitui Bot settings first)'
+      );
+    }
+  }
+  assertNotOwnerDmBlocked(settings) {
+    if (settings.groupReplyMode === "owner-dm" && !settings.mcpAllowAnyTarget) {
+      throw createForbiddenError(
+        "Group creation and member invites are forbidden while groupReplyMode is owner-dm (enable mcpAllowAnyTarget to override)"
+      );
+    }
+  }
+  /**
+   * Maps lowercased allowlisted account -> canonical configured casing (adminAccounts take precedence).
+   */
+  getAllowlistedAccountMap(settings) {
+    const map = /* @__PURE__ */ new Map();
+    for (const acct of [
+      ...parseAccessList(settings.adminAccounts),
+      ...parseAccessList(settings.allowedAccounts)
+    ]) {
+      const lower = acct.toLowerCase();
+      if (!map.has(lower)) {
+        map.set(lower, acct);
+      }
+    }
+    return map;
+  }
+  pruneCreateTimestamps(nowMs) {
+    while (this.createTimestamps.length > 0 && nowMs - this.createTimestamps[0] >= ONE_DAY_MS) {
+      this.createTimestamps.shift();
+    }
+  }
+  assertCreateRateLimit() {
+    const nowMs = this.now();
+    this.pruneCreateTimestamps(nowMs);
+    if (this.createTimestamps.length >= this.maxCreatesPerDay) {
+      throw createForbiddenError(
+        `Daily group creation limit reached (${this.maxCreatesPerDay}/day)`
+      );
+    }
+    const lastHourCount = this.createTimestamps.filter((ts) => nowMs - ts < ONE_HOUR_MS).length;
+    if (lastHourCount >= this.maxCreatesPerHour) {
+      throw createForbiddenError(
+        `Hourly group creation limit reached (${this.maxCreatesPerHour}/hour)`
+      );
+    }
+  }
+  recordCreateTimestamp() {
+    const nowMs = this.now();
+    this.pruneCreateTimestamps(nowMs);
+    this.createTimestamps.push(nowMs);
+  }
+  assertPendingCapacity() {
+    if (this.pending.size >= MAX_PENDING_GROUP_APPROVALS) {
+      throw createForbiddenError(
+        `Too many pending group approval requests (${MAX_PENDING_GROUP_APPROVALS}); please approve or reject existing cards first`
+      );
+    }
+  }
+  async resolveMemberProfiles(accounts, allowlistedMap) {
+    const unique = deduplicateAccounts(accounts);
+    const cache = await this.configStore.getDirectoryCache();
+    const profiles = /* @__PURE__ */ new Map();
+    const needLookup = [];
+    for (const acct of unique) {
+      const lower = acct.toLowerCase();
+      const cachedName = cache.users[lower];
+      const canonicalAccount = allowlistedMap.get(lower) ?? acct;
+      profiles.set(lower, {
+        account: canonicalAccount,
+        ...cachedName ? { name: cachedName } : {},
+        inAllowlist: allowlistedMap.has(lower)
+      });
+      if (!cachedName) {
+        needLookup.push(canonicalAccount);
+      }
+    }
+    const client = this.tuituiManager.getClient();
+    if (client?.user?.search && needLookup.length > 0) {
+      const targets = needLookup.slice(0, MAX_DIRECTORY_LOOKUPS_PER_APPROVAL);
+      await Promise.all(
+        targets.map(async (acct) => {
+          try {
+            const rawList = await client.user.search(acct);
+            const lower = acct.toLowerCase();
+            for (const item of rawList) {
+              const info = normalizeUserSearchItem(item);
+              if (!info) continue;
+              if (info.account.toLowerCase() === lower) {
+                profiles.set(lower, {
+                  account: info.account,
+                  ...info.name ? { name: info.name } : {},
+                  ...info.dept ? { dept: info.dept } : {},
+                  inAllowlist: allowlistedMap.has(lower)
+                });
+                break;
+              }
+            }
+          } catch {
+          }
+        })
+      );
+    }
+    return profiles;
+  }
+  async createAndDispatchApproval(input) {
+    const approvalId = `grp_${crypto4.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    const expiresInSec = Math.max(1, Math.round(this.ttlMs / 1e3));
+    const dynamicSecrets = await this.configStore.getAllDynamicSecrets();
+    const card = buildGroupApprovalCard({
+      approvalId,
+      action: input.action,
+      groupName: input.groupName,
+      groupId: input.groupId,
+      owner: input.owner,
+      members: input.members,
+      reason: input.reason,
+      expiresInSec,
+      wholeGroupReadOnlyWarning: input.wholeGroupReadOnlyWarning,
+      dynamicSecrets
+    });
+    const recipients = input.admins.slice(0, MAX_APPROVAL_ADMIN_RECIPIENTS);
+    const sentCards = [];
+    let lastSendError;
+    for (const adminAccount of recipients) {
+      try {
+        const res = await this.tuituiManager.sendInteractive({ accounts: [adminAccount] }, card);
+        const msgId = extractMessageId(res);
+        sentCards.push({ account: adminAccount, ...msgId ? { messageId: msgId } : {} });
+      } catch (err) {
+        lastSendError = err;
+      }
+    }
+    if (sentCards.length === 0) {
+      const errMsg = redactSecrets(
+        lastSendError instanceof Error ? lastSendError.message : String(lastSendError ?? "unknown error"),
+        dynamicSecrets
+      );
+      throw new Error(`Failed to deliver group approval card to any Admin: ${errMsg}`);
+    }
+    const nowMs = this.now();
+    const timer = setTimeout(() => {
+      void this.handleExpired(approvalId);
+    }, this.ttlMs);
+    if (typeof timer.unref === "function") {
+      timer.unref();
+    }
+    this.pending.set(approvalId, {
+      id: approvalId,
+      action: input.action,
+      groupName: input.groupName,
+      groupId: input.groupId,
+      owner: input.owner,
+      members: input.members,
+      reason: input.reason,
+      wholeGroupReadOnlyWarning: input.wholeGroupReadOnlyWarning,
+      createdAt: nowMs,
+      expiresAt: nowMs + this.ttlMs,
+      sentCards,
+      timer
+    });
+    const externalCount = input.members.filter((m) => !m.inAllowlist).length;
+    const safeGroupName = redactSecrets(input.groupName, dynamicSecrets);
+    await this.configStore.appendAuditLog({
+      level: "info",
+      category: "mcp",
+      message: `Requested Admin approval to ${input.action === "create" ? "create group" : "add members to"} "${safeGroupName}" (${approvalId})`,
+      detail: `admins=${sentCards.map((c) => c.account).join(",")} members=${input.members.map((m) => m.account).join(",")} external=${externalCount}`
+    }).catch(() => {
+    });
+    return {
+      ok: true,
+      status: "pending_approval",
+      approval_id: approvalId,
+      action: input.action,
+      expires_in_sec: expiresInSec,
+      sent_to_admins: sentCards.map((c) => c.account),
+      group_name: input.groupName,
+      ...input.groupId ? { group_id: input.groupId } : {},
+      ...input.owner ? { owner: input.owner } : {},
+      members: input.members,
+      external_member_count: externalCount,
+      ...input.wholeGroupReadOnlyWarning ? { whole_group_read_only_warning: true } : {},
+      message: input.action === "create" ? `\u5DF2\u5411\u7BA1\u7406\u5458\uFF08${sentCards.map((c) => c.account).join(", ")}\uFF09\u53D1\u9001\u5EFA\u7FA4\u786E\u8BA4\u5361\u7247\uFF0C\u7BA1\u7406\u5458\u70B9\u51FB\u300C\u786E\u8BA4\u5EFA\u7FA4\u300D\u540E\u5C06\u81EA\u52A8\u6267\u884C\u5E76\u5728\u5361\u7247\u4E2D\u5C55\u793A\u7FA4 ID\uFF08${expiresInSec} \u79D2\u5185\u6709\u6548\uFF09\u3002` : `\u5DF2\u5411\u7BA1\u7406\u5458\uFF08${sentCards.map((c) => c.account).join(", ")}\uFF09\u53D1\u9001\u62C9\u4EBA\u786E\u8BA4\u5361\u7247\uFF0C\u7BA1\u7406\u5458\u70B9\u51FB\u300C\u786E\u8BA4\u62C9\u4EBA\u300D\u540E\u5C06\u81EA\u52A8\u6267\u884C\uFF08${expiresInSec} \u79D2\u5185\u6709\u6548\uFF09\u3002`
+    };
+  }
+  async handleExpired(approvalId) {
+    const entry = this.pending.get(approvalId);
+    if (!entry) return;
+    this.pending.delete(approvalId);
+    const secrets = this.configStore.getCachedDynamicSecrets();
+    const safeGroupName = redactSecrets(entry.groupName, secrets);
+    await this.configStore.appendAuditLog({
+      level: "warn",
+      category: "card",
+      message: `Group ${entry.action} approval expired without response: "${safeGroupName}" (${approvalId})`
+    }).catch(() => {
+    });
+    const headTitle = entry.action === "create" ? "\u{1F465} \u5EFA\u7FA4\u5BA1\u6279" : "\u2795 \u7FA4\u804A\u62C9\u4EBA\u5BA1\u6279";
+    await this.lockAllCards(
+      entry,
+      void 0,
+      buildLockedCard(headTitle, "\u23F1\uFE0F \u5BA1\u6279\u5DF2\u8D85\u65F6\u53D6\u6D88", `\u64CD\u4F5C\u672A\u6267\u884C\uFF1A${safeGroupName}`)
+    );
+    await this.onStateChanged?.();
+  }
+  async lockAllCards(entry, callbackContext, lockedCard) {
+    const lockedMsgIds = /* @__PURE__ */ new Set();
+    let anyLocked = false;
+    for (const ref of entry.sentCards) {
+      if (!ref.messageId) continue;
+      lockedMsgIds.add(ref.messageId);
+      try {
+        await this.tuituiManager.modifyInteractive(
+          { accounts: [ref.account] },
+          ref.messageId,
+          lockedCard
+        );
+        anyLocked = true;
+      } catch {
+      }
+    }
+    if (callbackContext?.toTarget && callbackContext.messageId && !lockedMsgIds.has(callbackContext.messageId)) {
+      try {
+        await this.tuituiManager.modifyInteractive(
+          callbackContext.toTarget,
+          callbackContext.messageId,
+          lockedCard
+        );
+        anyLocked = true;
+      } catch {
+      }
+    }
+    return anyLocked;
+  }
+};
+
 // src/worker/mcp-server.ts
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
@@ -11768,7 +12572,7 @@ var MCP_TOOLS = [
   },
   {
     name: "tuitui_search_users",
-    description: "Look up Tuitui user accounts by name or account keyword. When mcpAllowAnyTarget is disabled (default), results are strictly restricted to allowlisted accounts so the bot cannot enumerate or message arbitrary directory contacts.",
+    description: "Look up Tuitui user accounts by name or account keyword. When both mcpAllowAnyTarget and allowGroupManagement are disabled (default), results are restricted to allowlisted accounts. When allowGroupManagement is enabled, non-allowlisted directory colleagues are also returned (marked inAllowlist=false) so they can be selected for Admin-approved group creation or invites; proactive messaging remains strictly restricted to allowlisted accounts.",
     inputSchema: {
       type: "object",
       properties: {
@@ -12218,6 +13022,69 @@ var MCP_TOOLS = [
       required: ["conversation_key", "file_path"],
       additionalProperties: false
     }
+  },
+  // Group Management Tools (2) — always require Admin interactive card approval
+  {
+    name: "tuitui_create_group",
+    description: "Request creating a new Tuitui group chat. Requires allowGroupManagement to be enabled. Always sends a private interactive confirmation card to Admins and executes only after an Admin clicks Confirm. The group owner (optional; defaults to the first Admin) must be an allowlisted account, while members may include temporary directory colleagues found via tuitui_search_users. Newly created groups are NOT automatically added to allowedGroups.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: {
+          type: "string",
+          minLength: 1,
+          maxLength: 100,
+          description: "Group chat name."
+        },
+        owner: {
+          type: "string",
+          minLength: 1,
+          description: "Optional Tuitui account of the group owner (must be in adminAccounts or allowedAccounts; defaults to the first configured Admin)."
+        },
+        members: {
+          type: "array",
+          minItems: 1,
+          maxItems: MAX_GROUP_MANAGE_MEMBERS,
+          items: { type: "string", minLength: 1 },
+          description: "List of Tuitui member accounts to include in the new group (use tuitui_search_users to verify exact accounts first)."
+        },
+        reason: {
+          type: "string",
+          maxLength: 300,
+          description: "Optional short note shown on the Admin approval card."
+        }
+      },
+      required: ["name", "members"],
+      additionalProperties: false
+    }
+  },
+  {
+    name: "tuitui_add_group_members",
+    description: "Request inviting one or more colleagues into an existing allowlisted Tuitui group chat. Requires allowGroupManagement to be enabled and the target groupId to be in allowedGroups. Always sends a private interactive confirmation card to Admins and executes only after an Admin clicks Confirm.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        groupId: {
+          type: "string",
+          minLength: 1,
+          description: "Target Tuitui group ID (must be in allowedGroups)."
+        },
+        members: {
+          type: "array",
+          minItems: 1,
+          maxItems: MAX_GROUP_MANAGE_MEMBERS,
+          items: { type: "string", minLength: 1 },
+          description: "List of Tuitui member accounts to invite (use tuitui_search_users to verify exact accounts first)."
+        },
+        reason: {
+          type: "string",
+          maxLength: 300,
+          description: "Optional short note shown on the Admin approval card."
+        }
+      },
+      required: ["groupId", "members"],
+      additionalProperties: false
+    }
   }
 ];
 var TOOL_NAMES = new Set(MCP_TOOLS.map((tool) => tool.name));
@@ -12273,6 +13140,24 @@ function requireNonEmptyString(args, field) {
     throw new ToolArgumentError(`Parameter "${field}" must be a non-empty string`);
   }
   return value.trim();
+}
+function requireNonEmptyStringArray(args, field, maxItems = MAX_GROUP_MANAGE_MEMBERS) {
+  const value = args[field];
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new ToolArgumentError(`Parameter "${field}" must be a non-empty array of strings`);
+  }
+  if (value.length > maxItems) {
+    throw new ToolArgumentError(`Parameter "${field}" must contain at most ${maxItems} items`);
+  }
+  const result = [];
+  for (let i = 0; i < value.length; i++) {
+    const item = value[i];
+    if (typeof item !== "string" || item.trim().length === 0) {
+      throw new ToolArgumentError(`${field}[${i}] must be a non-empty string`);
+    }
+    result.push(item.trim());
+  }
+  return result;
 }
 function optionalString(args, field) {
   const value = args[field];
@@ -12909,9 +13794,10 @@ var TuituiMcpServer = class {
         this.enabled = settings.enableMcpServer;
         this.allowAnyTarget = settings.mcpAllowAnyTarget;
         this.ensureConnected();
+        const allowDirectorySearch = settings.mcpAllowAnyTarget || settings.allowGroupManagement;
         const users = this.deps.searchUsers ? await this.deps.searchUsers({
           keyword,
-          allowAnyTarget: settings.mcpAllowAnyTarget
+          allowDirectorySearch
         }) : [];
         await this.safeAudit(
           "MCP tool: tuitui_search_users",
@@ -12920,6 +13806,7 @@ var TuituiMcpServer = class {
         );
         return {
           allowAnyTarget: settings.mcpAllowAnyTarget,
+          allowDirectorySearch,
           count: users.length,
           users
         };
@@ -13218,6 +14105,48 @@ var TuituiMcpServer = class {
         await this.safeAudit(
           "MCP tool: tuitui_bridge_send_file",
           `conversation_key=${conversation_key}`,
+          "info"
+        );
+        return result;
+      }
+      case "tuitui_create_group": {
+        const name = requireNonEmptyString(args, "name");
+        const owner = optionalString(args, "owner")?.trim() || void 0;
+        const members = requireNonEmptyStringArray(args, "members", MAX_GROUP_MANAGE_MEMBERS);
+        const reason = optionalString(args, "reason")?.trim() || void 0;
+        if (!this.deps.requestCreateGroup) {
+          throw new ToolAccessError("Group creation is not supported in this runtime");
+        }
+        this.ensureConnected();
+        const result = await this.deps.requestCreateGroup({
+          name,
+          ...owner ? { owner } : {},
+          members,
+          ...reason ? { reason } : {}
+        });
+        await this.safeAudit(
+          "MCP tool: tuitui_create_group",
+          `name=${name} members=${members.length}`,
+          "info"
+        );
+        return result;
+      }
+      case "tuitui_add_group_members": {
+        const groupId = requireNonEmptyString(args, "groupId");
+        const members = requireNonEmptyStringArray(args, "members", MAX_GROUP_MANAGE_MEMBERS);
+        const reason = optionalString(args, "reason")?.trim() || void 0;
+        if (!this.deps.requestAddGroupMembers) {
+          throw new ToolAccessError("Group member invite is not supported in this runtime");
+        }
+        this.ensureConnected();
+        const result = await this.deps.requestAddGroupMembers({
+          groupId,
+          members,
+          ...reason ? { reason } : {}
+        });
+        await this.safeAudit(
+          "MCP tool: tuitui_add_group_members",
+          `groupId=${groupId} members=${members.length}`,
           "info"
         );
         return result;
@@ -14091,27 +15020,6 @@ function isValidHttpUrl(raw) {
     return false;
   }
 }
-function normalizeUserSearchItem(raw) {
-  const accountCandidates = [raw.account, raw.user_account, raw.username, raw.login, raw.uid];
-  const account = accountCandidates.find((v) => typeof v === "string" && v.trim().length > 0)?.trim();
-  if (!account) return null;
-  const nameCandidates = [raw.name, raw.real_name, raw.nickname, raw.display_name, raw.user_name];
-  const name = nameCandidates.find((v) => typeof v === "string" && v.trim().length > 0)?.trim();
-  let dept;
-  if (Array.isArray(raw.dept)) {
-    const joined = raw.dept.map((d) => typeof d === "string" ? d.trim() : "").filter(Boolean).join(" / ");
-    if (joined) dept = joined;
-  } else if (typeof raw.dept === "string" && raw.dept.trim()) {
-    dept = raw.dept.trim();
-  } else if (typeof raw.department === "string" && raw.department.trim()) {
-    dept = raw.department.trim();
-  }
-  return {
-    account,
-    ...name ? { name } : {},
-    ...dept ? { dept } : {}
-  };
-}
 function buildAllowedTargetsSummary(settings, bindings, directoryCache) {
   const allowedGroups = parseAccessList(settings.allowedGroups);
   const allowedChannels = parseAccessList(settings.allowedTeamsChannels);
@@ -14238,6 +15146,16 @@ async function createWorkerRuntime(orca, overrides) {
       }
     }
   });
+  const groupApproval = new GroupApprovalManager({
+    configStore,
+    tuituiManager,
+    onStateChanged: () => {
+      if (!disposed) {
+        void broadcastStateRef().catch(() => {
+        });
+      }
+    }
+  });
   commandRouter = new CommandRouter({
     orca,
     configStore,
@@ -14245,6 +15163,7 @@ async function createWorkerRuntime(orca, overrides) {
     pairingManager,
     tuituiManager,
     botBridge,
+    onGroupApprovalAction: (payload, actor, callbackContext) => groupApproval.handleApprovalAction(payload, actor, callbackContext),
     onStateChanged: () => {
       if (!disposed) {
         void broadcastStateRef().catch(() => {
@@ -14326,7 +15245,7 @@ async function createWorkerRuntime(orca, overrides) {
       }));
       return { accounts, groups, channels };
     },
-    searchUsers: async ({ keyword, allowAnyTarget }) => {
+    searchUsers: async ({ keyword, allowDirectorySearch }) => {
       const [settings, cache] = await Promise.all([
         configStore.getSettings(),
         configStore.getDirectoryCache()
@@ -14365,7 +15284,7 @@ async function createWorkerRuntime(orca, overrides) {
           if (!parsed) continue;
           const lower = parsed.account.toLowerCase();
           const inAllowlist = allowedSet.has(lower);
-          if (!allowAnyTarget && !inAllowlist) continue;
+          if (!allowDirectorySearch && !inAllowlist) continue;
           if (parsed.name && inAllowlist) {
             nameUpdates[lower] = parsed.name;
           }
@@ -14556,7 +15475,9 @@ ${text}` : text;
     bridgeFail: (params) => botBridge.handleFail(params),
     bridgeAsk: (params) => botBridge.handleAsk(params),
     bridgeNotify: (params) => botBridge.handleNotify(params),
-    bridgeSendFile: (params) => botBridge.handleSendFile(params)
+    bridgeSendFile: (params) => botBridge.handleSendFile(params),
+    requestCreateGroup: (params) => groupApproval.requestCreateGroup(params),
+    requestAddGroupMembers: (params) => groupApproval.requestAddGroupMembers(params)
   });
   const enrichBotRoutes = async (routes, settings) => {
     const appScope = buildAppScope(settings.apiBaseUrl, settings.appId);
@@ -14937,6 +15858,7 @@ ${text}` : text;
       const nextSettings = await configStore.updateSettings({ groupReplyMode: mode });
       accessControl.updateSettings(nextSettings);
       await botBridge.closeRevokedScopedRequests();
+      await groupApproval.reconcileWithSettings(nextSettings);
       await configStore.appendAuditLog({
         level: "info",
         category: "auth",
@@ -15020,6 +15942,21 @@ ${text}` : text;
         level: "info",
         category: "auth",
         message: `${enabled ? "Enabled" : "Disabled"} Owner one-off @bot in unlisted groups/channels`
+      });
+      return broadcastState();
+    })
+  );
+  disposables.push(
+    orca.panels.handle("tuitui.setGroupManagement", async (input) => {
+      const enabled = Boolean(input?.enabled);
+      const nextSettings = await configStore.updateSettings({
+        allowGroupManagement: enabled
+      });
+      await groupApproval.reconcileWithSettings(nextSettings);
+      await configStore.appendAuditLog({
+        level: "info",
+        category: "auth",
+        message: `${enabled ? "Enabled" : "Disabled"} group creation & member invite tools (Admin card approval)`
       });
       return broadcastState();
     })
@@ -15179,6 +16116,7 @@ ${text}` : text;
       const nextSettings = await configStore.updateSettings({ [field]: nextValue });
       accessControl.updateSettings(nextSettings);
       await botBridge.closeRevokedScopedRequests();
+      await groupApproval.reconcileWithSettings(nextSettings);
       await configStore.appendAuditLog({
         level: "info",
         category: "auth",
@@ -15210,6 +16148,7 @@ ${text}` : text;
       accessControl.updateSettings(nextSettings);
       if (!input.enabled) {
         await botBridge.closeRevokedScopedRequests();
+        await groupApproval.reconcileWithSettings(nextSettings);
       }
       await configStore.appendAuditLog({
         level: "info",
@@ -15235,6 +16174,7 @@ ${text}` : text;
       });
       accessControl.updateSettings(nextSettings);
       await botBridge.closeRevokedScopedRequests();
+      await groupApproval.reconcileWithSettings(nextSettings);
       await configStore.appendAuditLog({
         level: "info",
         category: "auth",
@@ -15413,6 +16353,7 @@ ${text}` : text;
         const nextSettings = await configStore.getSettings();
         accessControl.updateSettings(nextSettings);
         await botBridge.closeRevokedScopedRequests();
+        await groupApproval.reconcileWithSettings(nextSettings);
         if (!change?.key || change.key === "enableMcpServer" || change.key === "mcpPort" || change.key === "mcpAllowAnyTarget") {
           await reconcileMcpServer(nextSettings);
         }
@@ -15453,6 +16394,7 @@ ${text}` : text;
     }
     disposables.length = 0;
     commandRouter.dispose();
+    groupApproval.dispose();
     botBridge.dispose();
     await Promise.allSettled([tuituiManager.disconnect(), mcpServer.stop()]);
   };
@@ -15464,6 +16406,7 @@ ${text}` : text;
     botBridge,
     teamsHandler,
     commandRouter,
+    groupApproval,
     mcpServer,
     buildStateSnapshot,
     broadcastState,
