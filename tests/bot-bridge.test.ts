@@ -678,4 +678,168 @@ describe('Worker v0.2.0 mountWorker integration (4 minimal capabilities)', () =>
       await w.deactivate()
     }
   })
+
+  test('R1 B2/B3: concurrent cancel inside handleProgress getAllDynamicSecrets blocks delivery & llm_output, and cancelled handleBotCardAction suppresses retry prompt', async () => {
+    const mock = createMockTuituiClient()
+
+    let fetchInterceptor: typeof fetch = (async () =>
+      new Response(JSON.stringify({ ok: true }), { status: 200 })) as typeof fetch
+
+    setWorkerTestOverrides({
+      clientFactory: () => mock.client,
+      fetchImpl: ((input: string | URL | Request, init?: RequestInit) =>
+        fetchInterceptor(input, init)) as typeof fetch,
+      startMcpServer: false,
+      autoConnect: false,
+      webhookRetryDelaysMs: [0]
+    })
+
+    const w = await mountWorker(workerMod, {
+      host: mockHost({
+        settings: {
+          appId: 'app_r1_race',
+          adminAccounts: 'alice_owner',
+          allowedGroups: 'grp_alpha',
+          defaultBotName: 'MyBot',
+          groupReplyMode: 'in-place',
+          enableAgentReport: true
+        },
+        secrets: {
+          app_secret: 'secret_r1_race_999'
+        }
+      })
+    })
+
+    try {
+      await w.request('tuitui.connect')
+      mock.triggerConnected()
+      await Promise.resolve()
+
+      await w.request('tuitui.upsertBotRoute', {
+        name: 'MyBot',
+        webhookUrl: 'https://orca.local/hooks/mybot-r1',
+        enabled: true,
+        setDefault: true
+      })
+
+      const rt = workerMod.getActiveWorkerRuntime()!
+
+      // B3: Concurrent /cancel lands inside handleProgress's getAllDynamicSecrets() async window
+      const dispatched = await rt.botBridge.dispatchToBot({
+        botName: 'MyBot',
+        kind: 'group',
+        targetId: 'grp_alpha',
+        messageId: 'msg_b3_1',
+        senderAccount: 'alice_owner',
+        senderRole: 'admin',
+        text: 'progress race test'
+      })
+      assert.equal(dispatched.ok, true)
+
+      const origGetSecrets = rt.configStore.getAllDynamicSecrets.bind(rt.configStore)
+      let inSecretsWindowResolve!: () => void
+      const inSecretsWindow = new Promise<void>((resolve) => {
+        inSecretsWindowResolve = resolve
+      })
+      let releaseSecrets!: () => void
+      const secretsGate = new Promise<void>((resolve) => {
+        releaseSecrets = resolve
+      })
+      let intercepted = false
+      rt.configStore.getAllDynamicSecrets = async () => {
+        const secrets = await origGetSecrets()
+        if (!intercepted) {
+          intercepted = true
+          inSecretsWindowResolve()
+          await secretsGate
+        }
+        return secrets
+      }
+
+      const sentBeforeProgress = mock.sentTexts.length
+      const progressPromise = rt.botBridge.handleProgress({
+        request_id: dispatched.requestId!,
+        text: 'must never be delivered',
+        stage: 'step-1'
+      })
+
+      await inSecretsWindow
+      await rt.botBridge.cancelConversationRequests({
+        kind: 'group',
+        targetId: 'grp_alpha',
+        actorAccount: 'alice_owner'
+      })
+      releaseSecrets()
+
+      await assert.rejects(
+        () => progressPromise,
+        (err: unknown) =>
+          err instanceof BridgeForbiddenError &&
+          err.message === 'forbidden: request was cancelled by user'
+      )
+      rt.configStore.getAllDynamicSecrets = origGetSecrets
+
+      // Zero progress messages delivered, and zero llm_output reported after agent_end
+      assert.equal(mock.sentTexts.length, sentBeforeProgress)
+      const agentEndIdx = mock.agentReports.findIndex((e) => e.event === 'agent_end')
+      assert.ok(agentEndIdx >= 0)
+      const afterEndEvents = mock.agentReports.slice(agentEndIdx + 1)
+      assert.deepEqual(afterEndEvents, [])
+
+      // B2 card cleanup: cancelling while handleBotCardAction webhook is in-flight suppresses retry prompt
+      const ask = await rt.botBridge.handleAsk({
+        conversation_key: dispatched.conversationKey!,
+        question: 'Confirm release?',
+        options: ['Ship', 'Hold']
+      })
+
+      let cardFetchStartedResolve!: () => void
+      const cardFetchStarted = new Promise<void>((resolve) => {
+        cardFetchStartedResolve = resolve
+      })
+      let releaseCardFetch!: (res: Response) => void
+      const cardFetchGate = new Promise<Response>((resolve) => {
+        releaseCardFetch = resolve
+      })
+      fetchInterceptor = (async () => {
+        cardFetchStartedResolve()
+        return cardFetchGate
+      }) as typeof fetch
+
+      const sentBeforeCardClick = mock.sentTexts.length
+      const cardActionPromise = rt.botBridge.handleBotCardAction(
+        {
+          a: 'bot_choice',
+          rid: ask.question_id,
+          ck: dispatched.conversationKey!,
+          opt: '0'
+        },
+        { account: 'alice_owner', name: 'Alice', role: 'admin' }
+      )
+
+      await cardFetchStarted
+      await rt.botBridge.cancelConversationRequests({
+        kind: 'group',
+        targetId: 'grp_alpha',
+        actorAccount: 'alice_owner'
+      })
+      await rt.botBridge.cancelPendingQuestionsForConversation({
+        kind: 'group',
+        targetId: 'grp_alpha',
+        reason: '已取消'
+      })
+      releaseCardFetch(new Response(JSON.stringify({ ok: true }), { status: 200 }))
+
+      const cardRes = await cardActionPromise
+      assert.equal(cardRes.ok, false)
+      assert.equal(cardRes.cancelled, true)
+      // Must NOT send "回调 Orca Bot 失败（可重试点击卡片）"
+      assert.equal(mock.sentTexts.length, sentBeforeCardClick)
+
+      assert.deepEqual(w.refusals, [])
+    } finally {
+      setWorkerTestOverrides(null)
+      await w.deactivate()
+    }
+  })
 })

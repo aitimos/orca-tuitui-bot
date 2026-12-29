@@ -171,6 +171,7 @@ export interface DispatchToBotOptions {
 
 export interface DispatchToBotResult {
   ok: boolean
+  cancelled?: boolean
   requestId?: string
   conversationKey?: string
   ownerDm?: boolean
@@ -885,6 +886,19 @@ export class OrcaBotBridge {
       )
     } catch (err) {
       this.clearRequestTimer(pending)
+      if (pending.cancelled) {
+        // Keep cancelled request in pendingRequests so any subsequent delayed callback
+        // consistently receives BridgeForbiddenError('forbidden: request was cancelled by user').
+        this.pruneFinishedRequests()
+        this.emitPendingCount()
+        return {
+          ok: false,
+          cancelled: true,
+          requestId,
+          conversationKey,
+          ...(ownerDm ? { ownerDm: true } : {})
+        }
+      }
       this.pendingRequests.delete(requestId)
       this.emitPendingCount()
       const safeError = sanitizeBridgeError(err, [...dynamicSecrets, webhookUrl])
@@ -905,6 +919,19 @@ export class OrcaBotBridge {
         conversationKey,
         ...(ownerDm ? { ownerDm: true } : {}),
         error: `调用 Orca Bot "${route.name}" 失败：${safeError}`
+      }
+    }
+
+    if (pending.cancelled || pending.revoked) {
+      this.clearRequestTimer(pending)
+      this.pruneFinishedRequests()
+      this.emitPendingCount()
+      return {
+        ok: false,
+        cancelled: true,
+        requestId,
+        conversationKey,
+        ...(ownerDm ? { ownerDm: true } : {})
       }
     }
 
@@ -967,6 +994,14 @@ export class OrcaBotBridge {
     }
 
     const secrets = await this.configStore.getAllDynamicSecrets()
+    const postSecretsRefusal = this.requestAccessRefusal(pending, settings)
+    if (postSecretsRefusal) {
+      if (!pending.revoked) {
+        this.markRevoked(pending)
+      }
+      throw new BridgeForbiddenError(postSecretsRefusal)
+    }
+
     const safeText = redactSecrets(params.text.trim(), secrets)
     const stagePart = params.stage?.trim() ? ` · ${params.stage.trim()}` : ''
 
@@ -978,7 +1013,13 @@ export class OrcaBotBridge {
       await this.deliverTextForRequest(pending, formatted)
     }
 
-    if (settings.enableAgentReport && !pending.ownerDm) {
+    if (
+      settings.enableAgentReport &&
+      !pending.ownerDm &&
+      !pending.cancelled &&
+      !pending.revoked &&
+      !pending.agentEnded
+    ) {
       const thinkingText = params.stage?.trim()
         ? `[${params.stage.trim()}] ${safeText}`
         : safeText
@@ -1025,6 +1066,15 @@ export class OrcaBotBridge {
       }
 
       const secrets = await this.configStore.getAllDynamicSecrets()
+      const postSecretsRefusal = this.requestAccessRefusal(pending, settings)
+      if (postSecretsRefusal) {
+        pending.settling = false
+        if (!pending.revoked) {
+          this.markRevoked(pending)
+        }
+        throw new BridgeForbiddenError(postSecretsRefusal)
+      }
+
       safeAnswer = redactSecrets(params.answer.trim(), secrets)
 
       let deliveredText = safeAnswer
@@ -1075,7 +1125,7 @@ export class OrcaBotBridge {
       .catch(() => {})
     this.onStateChanged?.()
 
-    if (settings.enableAgentReport && !pending.ownerDm) {
+    if (settings.enableAgentReport && !pending.ownerDm && !pending.agentEnded) {
       this.reportAgentEventSafe(pending, 'llm_output', {
         assistantText: truncateText(safeAnswer, 1000, 'head').text
       })
@@ -1128,6 +1178,15 @@ export class OrcaBotBridge {
       }
 
       const secrets = await this.configStore.getAllDynamicSecrets()
+      const postSecretsRefusal = this.requestAccessRefusal(pending, settings)
+      if (postSecretsRefusal) {
+        pending.settling = false
+        if (!pending.revoked) {
+          this.markRevoked(pending)
+        }
+        throw new BridgeForbiddenError(postSecretsRefusal)
+      }
+
       safeErr = sanitizeBridgeError(params.error, secrets)
       const originTag = pending.ownerDm ? ` · 来自 ${pending.chatName}` : ''
       const prefix = wasTimedOut
@@ -1687,6 +1746,9 @@ export class OrcaBotBridge {
 
     if (!dispatchRes.ok) {
       if (question) question.submitting = false
+      if (dispatchRes.cancelled || question?.cancelled) {
+        return dispatchRes
+      }
       if (imTarget) {
         await this.tuituiManager
           .sendMarkdownOrAttachment(
@@ -1695,6 +1757,11 @@ export class OrcaBotBridge {
           )
           .catch(() => {})
       }
+      return dispatchRes
+    }
+
+    if (question?.cancelled) {
+      question.submitting = false
       return dispatchRes
     }
 

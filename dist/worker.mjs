@@ -8393,6 +8393,17 @@ var OrcaBotBridge = class {
       );
     } catch (err) {
       this.clearRequestTimer(pending);
+      if (pending.cancelled) {
+        this.pruneFinishedRequests();
+        this.emitPendingCount();
+        return {
+          ok: false,
+          cancelled: true,
+          requestId,
+          conversationKey,
+          ...ownerDm ? { ownerDm: true } : {}
+        };
+      }
       this.pendingRequests.delete(requestId);
       this.emitPendingCount();
       const safeError = sanitizeBridgeError(err, [...dynamicSecrets, webhookUrl]);
@@ -8412,6 +8423,18 @@ var OrcaBotBridge = class {
         conversationKey,
         ...ownerDm ? { ownerDm: true } : {},
         error: `\u8C03\u7528 Orca Bot "${route.name}" \u5931\u8D25\uFF1A${safeError}`
+      };
+    }
+    if (pending.cancelled || pending.revoked) {
+      this.clearRequestTimer(pending);
+      this.pruneFinishedRequests();
+      this.emitPendingCount();
+      return {
+        ok: false,
+        cancelled: true,
+        requestId,
+        conversationKey,
+        ...ownerDm ? { ownerDm: true } : {}
       };
     }
     if (settings.enableAgentReport && !ownerDm) {
@@ -8464,6 +8487,13 @@ var OrcaBotBridge = class {
       throw new BridgeForbiddenError(refusal);
     }
     const secrets = await this.configStore.getAllDynamicSecrets();
+    const postSecretsRefusal = this.requestAccessRefusal(pending, settings);
+    if (postSecretsRefusal) {
+      if (!pending.revoked) {
+        this.markRevoked(pending);
+      }
+      throw new BridgeForbiddenError(postSecretsRefusal);
+    }
     const safeText = redactSecrets(params.text.trim(), secrets);
     const stagePart = params.stage?.trim() ? ` \xB7 ${params.stage.trim()}` : "";
     if (!params.silent) {
@@ -8471,7 +8501,7 @@ var OrcaBotBridge = class {
       const formatted = `${header}${safeText}`;
       await this.deliverTextForRequest(pending, formatted);
     }
-    if (settings.enableAgentReport && !pending.ownerDm) {
+    if (settings.enableAgentReport && !pending.ownerDm && !pending.cancelled && !pending.revoked && !pending.agentEnded) {
       const thinkingText = params.stage?.trim() ? `[${params.stage.trim()}] ${safeText}` : safeText;
       this.reportAgentEventSafe(pending, "llm_output", {
         thinking: truncateText(thinkingText, 500, "head").text
@@ -8507,6 +8537,14 @@ var OrcaBotBridge = class {
         throw new BridgeForbiddenError(refusal);
       }
       const secrets = await this.configStore.getAllDynamicSecrets();
+      const postSecretsRefusal = this.requestAccessRefusal(pending, settings);
+      if (postSecretsRefusal) {
+        pending.settling = false;
+        if (!pending.revoked) {
+          this.markRevoked(pending);
+        }
+        throw new BridgeForbiddenError(postSecretsRefusal);
+      }
       safeAnswer = redactSecrets(params.answer.trim(), secrets);
       let deliveredText = safeAnswer;
       if (pending.ownerDm) {
@@ -8547,7 +8585,7 @@ ${safeAnswer}`;
     ).catch(() => {
     });
     this.onStateChanged?.();
-    if (settings.enableAgentReport && !pending.ownerDm) {
+    if (settings.enableAgentReport && !pending.ownerDm && !pending.agentEnded) {
       this.reportAgentEventSafe(pending, "llm_output", {
         assistantText: truncateText(safeAnswer, 1e3, "head").text
       });
@@ -8590,6 +8628,14 @@ ${safeAnswer}`;
         throw new BridgeForbiddenError(refusal);
       }
       const secrets = await this.configStore.getAllDynamicSecrets();
+      const postSecretsRefusal = this.requestAccessRefusal(pending, settings);
+      if (postSecretsRefusal) {
+        pending.settling = false;
+        if (!pending.revoked) {
+          this.markRevoked(pending);
+        }
+        throw new BridgeForbiddenError(postSecretsRefusal);
+      }
       safeErr = sanitizeBridgeError(params.error, secrets);
       const originTag = pending.ownerDm ? ` \xB7 \u6765\u81EA ${pending.chatName}` : "";
       const prefix = wasTimedOut ? `\u274C [${pending.botName}${originTag} \u5EF6\u8FDF\u5931\u8D25\u901A\u77E5]` : `\u274C [${pending.botName}${originTag}]`;
@@ -9030,6 +9076,9 @@ ${userBlock}` : userBlock;
     }
     if (!dispatchRes.ok) {
       if (question) question.submitting = false;
+      if (dispatchRes.cancelled || question?.cancelled) {
+        return dispatchRes;
+      }
       if (imTarget) {
         await this.tuituiManager.sendMarkdownOrAttachment(
           imTarget,
@@ -9037,6 +9086,10 @@ ${userBlock}` : userBlock;
         ).catch(() => {
         });
       }
+      return dispatchRes;
+    }
+    if (question?.cancelled) {
+      question.submitting = false;
       return dispatchRes;
     }
     if (question) {
@@ -10708,13 +10761,25 @@ function formatError(err, secrets) {
   const raw = err instanceof Error ? err.message || err.name : String(err);
   return truncateText(redactSecrets(raw, secrets), 300, "head").text;
 }
+function extractMessageIdFromRecord(rec) {
+  if (typeof rec.msgid === "string" && rec.msgid.trim()) {
+    return rec.msgid.trim();
+  }
+  if (Array.isArray(rec.msgids)) {
+    for (const item of rec.msgids) {
+      if (isRecord2(item) && typeof item.msgid === "string" && item.msgid.trim()) {
+        return item.msgid.trim();
+      }
+    }
+  }
+  return void 0;
+}
 function extractMessageId2(resp) {
-  if (!resp || typeof resp !== "object") return void 0;
-  const rec = resp;
-  if (typeof rec.msgid === "string" && rec.msgid.trim()) return rec.msgid.trim();
-  if (rec.data && typeof rec.data === "object") {
-    const data = rec.data;
-    if (typeof data.msgid === "string" && data.msgid.trim()) return data.msgid.trim();
+  if (!isRecord2(resp)) return void 0;
+  const direct = extractMessageIdFromRecord(resp);
+  if (direct) return direct;
+  if (isRecord2(resp.data)) {
+    return extractMessageIdFromRecord(resp.data);
   }
   return void 0;
 }
@@ -10912,21 +10977,21 @@ var CommandRouter = class {
           }
           return;
         }
-        const keepPending = await this.routeGroupMemberMessage(ctx);
-        if (!keepPending && !ownerDmSilent) {
+        const outcome2 = await this.routeGroupMemberMessage(ctx);
+        if (outcome2 === "done" && !ownerDmSilent) {
           await this.tuituiManager.markImMessageDone(toTarget, messageId);
         }
         return;
       }
       if (cleanedText.startsWith("/")) {
-        const keepPendingEmoji2 = await this.dispatchSlashCommand(ctx);
-        if (!keepPendingEmoji2 && !ownerDmSilent) {
+        const outcome2 = await this.dispatchSlashCommand(ctx);
+        if (outcome2 === "done" && !ownerDmSilent) {
           await this.tuituiManager.markImMessageDone(toTarget, messageId);
         }
         return;
       }
-      const keepPendingEmoji = await this.routeNonSlashMessage(ctx);
-      if (!keepPendingEmoji && !ownerDmSilent) {
+      const outcome = await this.routeNonSlashMessage(ctx);
+      if (outcome === "done" && !ownerDmSilent) {
         await this.tuituiManager.markImMessageDone(toTarget, messageId);
       }
     } catch (err) {
@@ -11014,7 +11079,7 @@ var CommandRouter = class {
     await this.onStateChanged?.();
   }
   // ---------------------------------------------------------------------------
-  // Slash Commands (returns `true` if async Bot run keeps `👀` pending)
+  // Slash Commands (returns `'pending'` if async Bot run keeps `👀`, `'cancelled'` if aborted)
   // ---------------------------------------------------------------------------
   async dispatchSlashCommand(ctx) {
     const { token, rest } = parseFirstToken(ctx.cleanedText);
@@ -11031,36 +11096,36 @@ var CommandRouter = class {
     switch (cmd) {
       case "help":
         await this.cmdHelp(ctx);
-        return false;
+        return "done";
       case "status":
         await this.cmdStatus(ctx);
-        return false;
+        return "done";
       case "bots":
         await this.cmdBots(ctx);
-        return false;
+        return "done";
       case "clear":
       case "reset":
       case "new":
         await this.cmdClear(ctx);
-        return false;
+        return "done";
       case "cancel":
       case "stop":
         await this.cmdCancel(ctx, rest);
-        return false;
+        return "done";
       case "bind":
       case "bind-bot":
         await this.cmdBindBot(ctx, rest);
-        return false;
+        return "done";
       case "unbind":
         await this.cmdUnbind(ctx);
-        return false;
+        return "done";
       case "pair":
         await this.sendReply(
           ctx.replyTarget,
           "\u26A0\uFE0F `/pair` \u4EC5\u652F\u6301\u5728\u79C1\u804A\u4E2D\u4F7F\u7528\uFF0C\u8BF7\u76F4\u63A5\u79C1\u804A\u673A\u5668\u4EBA\u53D1\u9001 `/pair <6\u4F4D\u914D\u5BF9\u7801>`\u3002",
           ctx.ownerDmSilent ? void 0 : ctx.messageId
         );
-        return false;
+        return "done";
       default: {
         const botRoute = await this.configStore.getBotRouteMeta(cmdRaw);
         if (botRoute && botRoute.enabled) {
@@ -11071,7 +11136,7 @@ var CommandRouter = class {
           `\u672A\u8BC6\u522B\u7684\u547D\u4EE4\u6216 Bot \u8DEF\u7531 \`/${cmdRaw}\`\u3002\u53D1\u9001 \`/help\` \u6216 \`/bots\` \u67E5\u770B\u53EF\u7528\u5217\u8868\u3002`,
           ctx.ownerDmSilent ? void 0 : ctx.messageId
         );
-        return false;
+        return "done";
       }
     }
   }
@@ -11333,7 +11398,7 @@ ${disclaimer}`;
     const binding = await this.configStore.findBindingByTarget(ctx.kind, ctx.targetId);
     const botName = await this.configStore.resolveDefaultBotName(binding?.botName, ctx.settings);
     if (!botName) {
-      return false;
+      return "done";
     }
     return this.dispatchPromptToBot(ctx, botName, ctx.cleanedText);
   }
@@ -11346,7 +11411,7 @@ ${disclaimer}`;
         "\u5C1A\u672A\u914D\u7F6E\u9ED8\u8BA4 Orca Bot \u6216\u7ED1\u5B9A\u5F53\u524D\u4F1A\u8BDD\u3002\u8BF7\u5728 Orca \u53F3\u4FA7 Tuitui Bot \u9762\u677F\u6DFB\u52A0 Bot \u8DEF\u7531\uFF0C\u6216\u4F7F\u7528 `/bots` / `/bind-bot <Bot\u540D>`\u3002",
         ctx.ownerDmSilent ? void 0 : ctx.messageId
       );
-      return false;
+      return "done";
     }
     return this.dispatchPromptToBot(ctx, botName, ctx.cleanedText);
   }
@@ -11391,12 +11456,15 @@ ${disclaimer}`;
       text: built.prompt
     });
     if (!res.ok) {
+      if (res.cancelled) {
+        return "cancelled";
+      }
       await this.sendReply(
         ctx.replyTarget,
         `\u274C ${res.error ?? "\u8F6C\u53D1\u5230 Orca Bot \u5931\u8D25\u3002"}`,
         ctx.ownerDmSilent ? void 0 : ctx.messageId
       );
-      return false;
+      return "done";
     }
     if (watermarkKey && historyDelta?.nextWatermark) {
       this.rememberGroupWatermark(watermarkKey, historyDelta.nextWatermark);
@@ -11405,7 +11473,7 @@ ${disclaimer}`;
       await this.configStore.consumeContextResetNotice(ctx.kind, ctx.targetId, pendingResetAt).catch(() => {
       });
     }
-    return true;
+    return "pending";
   }
   // ---------------------------------------------------------------------------
   // Interactive Card Callback (`interactive_action`)

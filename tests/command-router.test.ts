@@ -2,7 +2,7 @@ import type { TuituiBotClient, TuituiEventBody } from '@qihoo/tuitui-bot-sdk'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import { assert, describe, test } from 'orca/testing'
 import { AccessControl, PairingManager } from '../src/worker/access-control.js'
-import { OrcaBotBridge } from '../src/worker/bot-bridge.js'
+import { BridgeForbiddenError, OrcaBotBridge } from '../src/worker/bot-bridge.js'
 import { encodeCardAction } from '../src/worker/cards.js'
 import { CommandRouter } from '../src/worker/command-router.js'
 import { ConfigStore } from '../src/worker/config-store.js'
@@ -1306,5 +1306,302 @@ describe('CommandRouter (v0.2.0 Pure Bot Bridge)', () => {
     assert.ok(odmCancelSent.text.includes('不强杀 Orca 本地进程'))
 
     env.botBridge.dispose()
+  })
+
+  test('R1 B1: /clear extracts clearMsgId from Tuitui msgids array response and excludes confirmation reply from next turn', async () => {
+    const env = createFakeEnvironment({ settings: { recentGroupContextLimit: 10 } })
+    await env.connectMock()
+    await env.seedBotRoute('ReleaseBot', 'https://orca.local/hooks/release')
+
+    const client = env.tuituiManager.getClient()!
+    let sendCount = 0
+    client.im.sendText = async (p: unknown) => {
+      env.sdkCalls.sendText.push(p)
+      sendCount += 1
+      if (sendCount === 1) {
+        // Real Tuitui /message/custom/send shape: top-level msgids array without top-level msgid
+        return {
+          errcode: 0,
+          errmsg: 'ok',
+          msgids: [{ to: 'grp_1', msgid: 'clear_reply_msgid_99' }]
+        } as never
+      }
+      // Nested data.msgids shape
+      return {
+        errcode: 0,
+        errmsg: 'ok',
+        data: { msgids: [{ to: 'grp_1', msgid: 'clear_reply_nested_100' }] }
+      } as never
+    }
+
+    const baseTs = Date.now()
+    let historyMsgs: Array<Record<string, unknown>> = [
+      {
+        msgid: 'old_pre_clear',
+        timestamp: String(baseTs - 3000),
+        user_account: 'bob',
+        user_name: 'Bob',
+        data: { msg_type: 'text', text: 'stale-before-clear' }
+      },
+      {
+        msgid: 'cmd_clear_1',
+        timestamp: String(baseTs - 2000),
+        user_account: 'alice',
+        user_name: 'Alice',
+        data: { msg_type: 'text', text: '@OrcaBot /clear' }
+      },
+      {
+        msgid: 'clear_reply_msgid_99',
+        timestamp: String(baseTs - 1000),
+        user_account: 'orca_bot',
+        user_name: 'OrcaBot',
+        data: { msg_type: 'text', text: '🧹 已清理当前会话上下文' }
+      },
+      {
+        msgid: 'post_clear_msg',
+        timestamp: String(baseTs + 1000),
+        user_account: 'bob',
+        user_name: 'Bob',
+        data: { msg_type: 'text', text: 'fresh-post-clear-note' }
+      },
+      {
+        msgid: 'turn_after_clear',
+        timestamp: String(baseTs + 2000),
+        user_account: 'alice',
+        user_name: 'Alice',
+        data: { msg_type: 'text', text: '@OrcaBot what is new?' }
+      }
+    ]
+    client.im.getHistory = async () =>
+      ({ errcode: 0, errmsg: 'ok', cursor: '', has_more: false, time: '', msgs: historyMsgs }) as never
+
+    await env.router.handleEvent({
+      event: 'group_chat',
+      group_id: 'grp_1',
+      group_name: 'Eng',
+      user_account: 'alice',
+      user_name: 'Alice',
+      timestamp: String(baseTs - 2000),
+      data: { msg_type: 'text', msgid: 'cmd_clear_1', at_me: true, text: '@OrcaBot /clear' }
+    } as TuituiEventBody)
+
+    const savedState = await env.configStore.getContextState('group', 'grp_1')
+    assert.equal(savedState?.clearMsgId, 'clear_reply_msgid_99')
+
+    await env.router.handleEvent({
+      event: 'group_chat',
+      group_id: 'grp_1',
+      group_name: 'Eng',
+      user_account: 'alice',
+      user_name: 'Alice',
+      timestamp: String(baseTs + 2000),
+      data: { msg_type: 'text', msgid: 'turn_after_clear', at_me: true, text: '@OrcaBot what is new?' }
+    } as TuituiEventBody)
+
+    const nextPrompt = String(env.webhookRequests[0].body.text)
+    assert.ok(nextPrompt.startsWith('[CONTEXT_RESET —'))
+    assert.equal(nextPrompt.includes('stale-before-clear'), false)
+    assert.equal(nextPrompt.includes('已清理当前会话上下文'), false)
+    assert.ok(nextPrompt.includes('fresh-post-clear-note'))
+
+    // Also verify nested data.msgids extraction on a second /clear
+    await env.router.handleEvent({
+      event: 'group_chat',
+      group_id: 'grp_1',
+      group_name: 'Eng',
+      user_account: 'alice',
+      user_name: 'Alice',
+      timestamp: String(baseTs + 3000),
+      data: { msg_type: 'text', msgid: 'cmd_clear_2', at_me: true, text: '@OrcaBot /clear' }
+    } as TuituiEventBody)
+    assert.equal(
+      (await env.configStore.getContextState('group', 'grp_1'))?.clearMsgId,
+      'clear_reply_nested_100'
+    )
+
+    env.botBridge.dispose()
+  })
+
+  test('R1 B2: cancelling while webhook fetch is in-flight or during retry backoff prevents inverted agent events, preserves [CONTEXT_RESET], retains cancelled request for forbidden errors, and avoids false failure replies or ✅ reactions', async () => {
+    // Case A: Cancelled while fetch is in-flight, then fetch resolves 200 OK
+    {
+      const env = createFakeEnvironment()
+      await env.connectMock()
+      await env.seedBotRoute('ReleaseBot', 'https://orca.local/hooks/release')
+
+      // Set pending [CONTEXT_RESET]
+      await env.router.handleEvent({
+        event: 'single_chat',
+        user_account: 'alice',
+        user_name: 'Alice',
+        data: { msg_type: 'text', msgid: 'm_clear_a', text: '/clear' }
+      } as TuituiEventBody)
+      assert.equal((await env.configStore.getContextState('direct', 'alice'))?.resetNoticePending, true)
+
+      let fetchStartedResolve!: () => void
+      const fetchStarted = new Promise<void>((resolve) => {
+        fetchStartedResolve = resolve
+      })
+      let releaseFetch!: (res: Response) => void
+      const fetchGate = new Promise<Response>((resolve) => {
+        releaseFetch = resolve
+      })
+      let capturedReqId = ''
+
+      const bridgeAny = env.botBridge as unknown as { fetchImpl: typeof fetch }
+      bridgeAny.fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        capturedReqId = String(body.request_id ?? '')
+        fetchStartedResolve()
+        return fetchGate
+      }) as typeof fetch
+
+      const sendCountBefore = env.sdkCalls.sendText.length
+      const firstRun = env.router.handleEvent({
+        event: 'single_chat',
+        user_account: 'alice',
+        user_name: 'Alice',
+        data: { msg_type: 'text', msgid: 'm_inflight_ok', text: 'slow webhook request' }
+      } as TuituiEventBody)
+
+      await fetchStarted
+      assert.ok(capturedReqId)
+
+      // Cancel while fetch is still pending
+      await env.router.handleEvent({
+        event: 'single_chat',
+        user_account: 'alice',
+        user_name: 'Alice',
+        data: { msg_type: 'text', msgid: 'm_cancel_a', text: '/cancel' }
+      } as TuituiEventBody)
+
+      // Now webhook returns 200 OK
+      releaseFetch(new Response(JSON.stringify({ ok: true }), { status: 200 }))
+      await firstRun
+
+      // 1) No message_received or llm_input emitted after agent_end
+      const events = env.sdkCalls.agentReports.map((e) => e.event)
+      assert.equal(events.includes('message_received'), false)
+      assert.equal(events.includes('llm_input'), false)
+      assert.deepEqual(events, ['agent_end'])
+
+      // 2) [CONTEXT_RESET] must NOT have been consumed
+      assert.equal((await env.configStore.getContextState('direct', 'alice'))?.resetNoticePending, true)
+
+      // 3) Only the /cancel confirmation was sent (no misleading failure message after it)
+      const textsAfter = env.sdkCalls.sendText
+        .slice(sendCountBefore)
+        .map((call) => (call as { text: string }).text)
+      assert.equal(textsAfter.length, 1)
+      assert.ok(textsAfter[0].includes('已取消'))
+      assert.equal(textsAfter.some((t) => t.includes('调用 Orca Bot') || t.includes('失败')), false)
+
+      // 4) Original message must NOT receive a ✅ reaction
+      const origReactions = env.sdkCalls.emojiReaction
+        .filter((r) => (r as { messageId: string }).messageId === 'm_inflight_ok')
+        .map((r) => `${(r as { emoji: string }).emoji}:${Boolean((r as { cancel?: boolean }).cancel)}`)
+      assert.equal(origReactions.includes('✅:false'), false)
+      assert.ok(origReactions.includes('👀:true'))
+
+      // 5) Subsequent callback still throws BridgeForbiddenError('forbidden: request was cancelled by user')
+      await assert.rejects(
+        () => env.botBridge.handleComplete({ request_id: capturedReqId, answer: 'too late' }),
+        (err: unknown) =>
+          err instanceof BridgeForbiddenError &&
+          err.message === 'forbidden: request was cancelled by user'
+      )
+
+      env.botBridge.dispose()
+    }
+
+    // Case B: Cancelled during 503 retry backoff
+    {
+      const env = createFakeEnvironment()
+      await env.connectMock()
+      await env.seedBotRoute('ReleaseBot', 'https://orca.local/hooks/release')
+
+      let attemptCount = 0
+      let capturedReqId = ''
+      let firstAttemptDoneResolve!: () => void
+      const firstAttemptDone = new Promise<void>((resolve) => {
+        firstAttemptDoneResolve = resolve
+      })
+
+      const backoffBridge = new OrcaBotBridge({
+        configStore: env.configStore,
+        accessControl: env.accessControl,
+        tuituiManager: env.tuituiManager,
+        orca: env.orca,
+        retryDelaysMs: [0, 120],
+        fetchImpl: (async (_input: string | URL | Request, init?: RequestInit) => {
+          attemptCount += 1
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+          capturedReqId = String(body.request_id ?? '')
+          firstAttemptDoneResolve()
+          return new Response('temporary 503', { status: 503 })
+        }) as typeof fetch
+      })
+      const backoffRouter = new CommandRouter({
+        orca: env.orca,
+        configStore: env.configStore,
+        accessControl: env.accessControl,
+        pairingManager: env.pairingManager,
+        tuituiManager: env.tuituiManager,
+        botBridge: backoffBridge
+      })
+
+      const sendCountBefore = env.sdkCalls.sendText.length
+      const backoffRun = backoffRouter.handleEvent({
+        event: 'single_chat',
+        user_account: 'alice',
+        user_name: 'Alice',
+        data: { msg_type: 'text', msgid: 'm_backoff', text: 'retrying task' }
+      } as TuituiEventBody)
+
+      await firstAttemptDone
+      // Cancel during retry backoff window
+      await backoffRouter.handleEvent({
+        event: 'single_chat',
+        user_account: 'alice',
+        user_name: 'Alice',
+        data: { msg_type: 'text', msgid: 'm_cancel_b', text: '/cancel' }
+      } as TuituiEventBody)
+
+      await backoffRun
+
+      // Only 1 fetch attempt occurred; cancelled request stays retained in pendingRequests
+      assert.equal(attemptCount, 1)
+      assert.equal(backoffBridge.getPendingRequest(capturedReqId)?.cancelled, true)
+      assert.equal(backoffBridge.getPendingCount(), 0)
+
+      // Subsequent callbacks throw BridgeForbiddenError('forbidden: request was cancelled by user')
+      for (const op of [
+        () => backoffBridge.handleProgress({ request_id: capturedReqId, text: 'late progress' }),
+        () => backoffBridge.handleComplete({ request_id: capturedReqId, answer: 'late complete' }),
+        () => backoffBridge.handleFail({ request_id: capturedReqId, error: 'late fail' })
+      ]) {
+        await assert.rejects(
+          op,
+          (err: unknown) =>
+            err instanceof BridgeForbiddenError &&
+            err.message === 'forbidden: request was cancelled by user'
+        )
+      }
+
+      // No misleading failure reply and no ✅ on cancelled original message
+      const textsAfter = env.sdkCalls.sendText
+        .slice(sendCountBefore)
+        .map((call) => (call as { text: string }).text)
+      assert.equal(textsAfter.length, 1)
+      assert.ok(textsAfter[0].includes('已取消'))
+      const origReactions = env.sdkCalls.emojiReaction
+        .filter((r) => (r as { messageId: string }).messageId === 'm_backoff')
+        .map((r) => `${(r as { emoji: string }).emoji}:${Boolean((r as { cancel?: boolean }).cancel)}`)
+      assert.equal(origReactions.includes('✅:false'), false)
+
+      backoffRouter.dispose()
+      backoffBridge.dispose()
+      env.botBridge.dispose()
+    }
   })
 })

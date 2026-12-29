@@ -99,13 +99,28 @@ function formatError(err: unknown, secrets: readonly string[]): string {
   return truncateText(redactSecrets(raw, secrets), 300, 'head').text
 }
 
+type DispatchEmojiOutcome = 'pending' | 'done' | 'cancelled'
+
+function extractMessageIdFromRecord(rec: Record<string, unknown>): string | undefined {
+  if (typeof rec.msgid === 'string' && rec.msgid.trim()) {
+    return rec.msgid.trim()
+  }
+  if (Array.isArray(rec.msgids)) {
+    for (const item of rec.msgids) {
+      if (isRecord(item) && typeof item.msgid === 'string' && item.msgid.trim()) {
+        return item.msgid.trim()
+      }
+    }
+  }
+  return undefined
+}
+
 function extractMessageId(resp: unknown): string | undefined {
-  if (!resp || typeof resp !== 'object') return undefined
-  const rec = resp as Record<string, unknown>
-  if (typeof rec.msgid === 'string' && rec.msgid.trim()) return rec.msgid.trim()
-  if (rec.data && typeof rec.data === 'object') {
-    const data = rec.data as Record<string, unknown>
-    if (typeof data.msgid === 'string' && data.msgid.trim()) return data.msgid.trim()
+  if (!isRecord(resp)) return undefined
+  const direct = extractMessageIdFromRecord(resp)
+  if (direct) return direct
+  if (isRecord(resp.data)) {
+    return extractMessageIdFromRecord(resp.data)
   }
   return undefined
 }
@@ -354,23 +369,23 @@ export class CommandRouter {
           }
           return
         }
-        const keepPending = await this.routeGroupMemberMessage(ctx)
-        if (!keepPending && !ownerDmSilent) {
+        const outcome = await this.routeGroupMemberMessage(ctx)
+        if (outcome === 'done' && !ownerDmSilent) {
           await this.tuituiManager.markImMessageDone(toTarget, messageId)
         }
         return
       }
 
       if (cleanedText.startsWith('/')) {
-        const keepPendingEmoji = await this.dispatchSlashCommand(ctx)
-        if (!keepPendingEmoji && !ownerDmSilent) {
+        const outcome = await this.dispatchSlashCommand(ctx)
+        if (outcome === 'done' && !ownerDmSilent) {
           await this.tuituiManager.markImMessageDone(toTarget, messageId)
         }
         return
       }
 
-      const keepPendingEmoji = await this.routeNonSlashMessage(ctx)
-      if (!keepPendingEmoji && !ownerDmSilent) {
+      const outcome = await this.routeNonSlashMessage(ctx)
+      if (outcome === 'done' && !ownerDmSilent) {
         await this.tuituiManager.markImMessageDone(toTarget, messageId)
       }
     } catch (err) {
@@ -477,10 +492,10 @@ export class CommandRouter {
   }
 
   // ---------------------------------------------------------------------------
-  // Slash Commands (returns `true` if async Bot run keeps `👀` pending)
+  // Slash Commands (returns `'pending'` if async Bot run keeps `👀`, `'cancelled'` if aborted)
   // ---------------------------------------------------------------------------
 
-  private async dispatchSlashCommand(ctx: MessageContext): Promise<boolean> {
+  private async dispatchSlashCommand(ctx: MessageContext): Promise<DispatchEmojiOutcome> {
     const { token, rest } = parseFirstToken(ctx.cleanedText)
     const cmdRaw = token.slice(1)
     const cmd = cmdRaw.toLowerCase()
@@ -498,36 +513,36 @@ export class CommandRouter {
     switch (cmd) {
       case 'help':
         await this.cmdHelp(ctx)
-        return false
+        return 'done'
       case 'status':
         await this.cmdStatus(ctx)
-        return false
+        return 'done'
       case 'bots':
         await this.cmdBots(ctx)
-        return false
+        return 'done'
       case 'clear':
       case 'reset':
       case 'new':
         await this.cmdClear(ctx)
-        return false
+        return 'done'
       case 'cancel':
       case 'stop':
         await this.cmdCancel(ctx, rest)
-        return false
+        return 'done'
       case 'bind':
       case 'bind-bot':
         await this.cmdBindBot(ctx, rest)
-        return false
+        return 'done'
       case 'unbind':
         await this.cmdUnbind(ctx)
-        return false
+        return 'done'
       case 'pair':
         await this.sendReply(
           ctx.replyTarget,
           '⚠️ `/pair` 仅支持在私聊中使用，请直接私聊机器人发送 `/pair <6位配对码>`。',
           ctx.ownerDmSilent ? undefined : ctx.messageId
         )
-        return false
+        return 'done'
       default: {
         // Check if `/<BotName> <prompt>` matches an enabled Orca Bot route
         const botRoute = await this.configStore.getBotRouteMeta(cmdRaw)
@@ -539,7 +554,7 @@ export class CommandRouter {
           `未识别的命令或 Bot 路由 \`/${cmdRaw}\`。发送 \`/help\` 或 \`/bots\` 查看可用列表。`,
           ctx.ownerDmSilent ? undefined : ctx.messageId
         )
-        return false
+        return 'done'
       }
     }
   }
@@ -845,16 +860,16 @@ export class CommandRouter {
   // Message Forwarding to Orca Bot Bridge
   // ---------------------------------------------------------------------------
 
-  private async routeGroupMemberMessage(ctx: MessageContext): Promise<boolean> {
+  private async routeGroupMemberMessage(ctx: MessageContext): Promise<DispatchEmojiOutcome> {
     const binding = await this.configStore.findBindingByTarget(ctx.kind, ctx.targetId)
     const botName = await this.configStore.resolveDefaultBotName(binding?.botName, ctx.settings)
     if (!botName) {
-      return false
+      return 'done'
     }
     return this.dispatchPromptToBot(ctx, botName, ctx.cleanedText)
   }
 
-  private async routeNonSlashMessage(ctx: MessageContext): Promise<boolean> {
+  private async routeNonSlashMessage(ctx: MessageContext): Promise<DispatchEmojiOutcome> {
     const binding = ctx.unlistedGroup
       ? undefined
       : await this.configStore.findBindingByTarget(ctx.kind, ctx.targetId)
@@ -866,7 +881,7 @@ export class CommandRouter {
         '尚未配置默认 Orca Bot 或绑定当前会话。请在 Orca 右侧 Tuitui Bot 面板添加 Bot 路由，或使用 `/bots` / `/bind-bot <Bot名>`。',
         ctx.ownerDmSilent ? undefined : ctx.messageId
       )
-      return false
+      return 'done'
     }
 
     return this.dispatchPromptToBot(ctx, botName, ctx.cleanedText)
@@ -876,7 +891,7 @@ export class CommandRouter {
     ctx: MessageContext,
     botName: string,
     promptBody: string
-  ): Promise<boolean> {
+  ): Promise<DispatchEmojiOutcome> {
     const contextState = await this.configStore
       .getContextState(ctx.kind, ctx.targetId)
       .catch(() => undefined)
@@ -934,12 +949,15 @@ export class CommandRouter {
     })
 
     if (!res.ok) {
+      if (res.cancelled) {
+        return 'cancelled'
+      }
       await this.sendReply(
         ctx.replyTarget,
         `❌ ${res.error ?? '转发到 Orca Bot 失败。'}`,
         ctx.ownerDmSilent ? undefined : ctx.messageId
       )
-      return false
+      return 'done'
     }
 
     // Advance the per-group incremental watermark and consume the one-time reset banner ONLY after dispatch succeeds
@@ -953,7 +971,7 @@ export class CommandRouter {
     }
 
     // Keep 👀 pending until tuitui_bridge_complete / fail / timeout flips it
-    return true
+    return 'pending'
   }
 
   // ---------------------------------------------------------------------------
