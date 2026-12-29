@@ -4,46 +4,62 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import type {
   AccessRole,
   ConversationKind,
-  InteractiveCardActionPayload
+  InteractiveCardActionPayload,
+  PluginSettings,
+  ReplyHandleBinding,
+  SelfCheckSnapshot
 } from '../shared/types.js'
-import { buildBotDecisionCard, buildLockedCard } from './cards.js'
-import type { ConfigStore } from './config-store.js'
+import {
+  isGroupMemberOptedIn,
+  parseAccessList,
+  type AccessControl
+} from './access-control.js'
+import { buildBotDecisionCard, buildLockedCard, buildSelfCheckCard } from './cards.js'
+import type { ConfigStore, PersistedConversationRef } from './config-store.js'
 import { formatUserRequestBlock, wrapReferenceContext } from './context-builder.js'
 import { conversationToImTarget, readSafeLocalFile } from './helpers.js'
 import { redactSecrets, truncateText } from './redact.js'
 import type { TuituiManager } from './tuitui-manager.js'
 
 export const DEFAULT_WEBHOOK_RETRY_DELAYS_MS: readonly number[] = [0, 600, 1800]
+export const PRIVATE_REPLY_PREFIX = 'priv_'
+export const GROUP_MEMBER_KEY_PREFIX = 'mem_'
+export const UNLISTED_GROUP_KEY_PREFIX = 'unl_'
+
 const WEBHOOK_ATTEMPT_TIMEOUT_MS = 15_000
 const MAX_STORED_CONVERSATIONS = 500
+const MAX_STORED_REPLY_HANDLES = 500
 const MAX_STORED_QUESTIONS = 300
-const MAX_TIMED_OUT_REQUESTS = 300
+const MAX_FINISHED_REQUESTS = 300
 
 const URL_PATTERN = /\bhttps?:\/\/[^\s"'<>)\]]+/gi
 
-export interface BotConversationRef {
-  conversationKey: string
-  kind: ConversationKind
-  targetId: string
-  teamId?: string
-  parentPostId?: string
-  chatName: string
-  botName: string
-  updatedAt: number
+export interface BotConversationRef extends PersistedConversationRef {}
+
+export interface OwnerDmDelivery {
+  account: string
+  pairingRevision: string
 }
 
 export interface PendingBotRequest {
   requestId: string
   conversationKey: string
   botName: string
+  appScope: string
+  routeRevision: string
   kind: ConversationKind
   targetId: string
   teamId?: string
   parentPostId?: string
+  chatName: string
   sourceMessageId?: string
   senderAccount: string
   senderName: string
   senderRole: AccessRole
+  ownerDm?: OwnerDmDelivery
+  unlistedGroup?: boolean
+  memberRevoked?: boolean
+  unlistedRevoked?: boolean
   createdAt: number
   timedOut: boolean
   completed: boolean
@@ -59,6 +75,18 @@ export interface PendingBotQuestion {
   messageId?: string
   createdAt: number
   answered: boolean
+}
+
+interface SelfCheckInternalState {
+  probeId: string
+  targetAccount: string
+  pairingRevision: string
+  messageId?: string
+  state: 'sent' | 'confirmed' | 'failed'
+  sentAt: number
+  confirmedAt?: number
+  latencyMs?: number
+  error?: string
 }
 
 export interface BotDispatchPayload {
@@ -90,7 +118,12 @@ export interface DispatchToBotOptions {
   senderAccount: string
   senderName?: string
   senderRole: AccessRole
-  /** Message prompt already wrapped with `[REFERENCE_CONTEXT]` / `[USER_REQUEST]`. */
+  unlistedGroup?: boolean
+  /** Pre-selected conversation key (e.g. from a card callback on a `priv_` handle). */
+  conversationKeyOverride?: string
+  /** Force owner-dm delivery (e.g. card callback on an existing `priv_` handle even after switching back to in-place). */
+  ownerDmOverride?: OwnerDmDelivery
+  /** Message prompt already wrapped with `[REFERENCE_CONTEXT]` / `[USER_REQUEST]` or read-only framing. */
   text: string
   source?: 'tuitui_message' | 'card_action'
   action?: string
@@ -102,6 +135,7 @@ export interface DispatchToBotResult {
   ok: boolean
   requestId?: string
   conversationKey?: string
+  ownerDm?: boolean
   error?: string
 }
 
@@ -151,15 +185,57 @@ export interface BotCardActionContext {
 
 export interface OrcaBotBridgeOptions {
   configStore: ConfigStore
+  accessControl?: AccessControl
   tuituiManager: TuituiManager
   orca?: Pick<OrcaWorkerApi, 'log'>
   fetchImpl?: typeof fetch
   retryDelaysMs?: readonly number[]
+  onPendingCountChange?: (count: number) => void
+  onStateChanged?: () => void
 }
 
 /**
- * Generates a deterministic, opaque `conversation_key` (e.g. `tt_direct_<hash>`,
- * `tt_group_<hash>`, `tt_channel_<hash>`) so Orca Bots never see raw Tuitui IDs or credentials.
+ * Normalizes `(apiBaseUrl, appId)` into a stable scope string so changing credentials
+ * automatically invalidates old route verifications and private reply handles.
+ */
+export function buildAppScope(apiBaseUrl: string, appId: string): string {
+  const cleanUrl = apiBaseUrl.trim().replace(/\/+$/, '').toLowerCase()
+  const cleanApp = appId.trim()
+  return `${cleanUrl}|${cleanApp}`
+}
+
+/**
+ * Derives a deterministic pairing revision tied to `(appScope, ownerAccount)`.
+ */
+export function ownerPairingRevision(appScope: string, ownerAccount: string): string {
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify([appScope, ownerAccount.trim().toLowerCase()]))
+    .digest('hex')
+    .slice(0, 16)
+}
+
+/**
+ * Fingerprints `(botName, webhookUrl)` without storing the raw URL.
+ */
+export function routeFingerprint(botName: string, webhookUrl: string): string {
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify([botName.trim().toLowerCase(), webhookUrl.trim()]))
+    .digest('hex')
+    .slice(0, 20)
+}
+
+/**
+ * Builds the verification lookup key for a route under a specific Tuitui app scope.
+ */
+export function scopedRouteKey(appScope: string, routeRevision: string): string {
+  return `${appScope}::${routeRevision}`
+}
+
+/**
+ * Generates a deterministic, opaque public `conversation_key` (`tt_direct_*`, `tt_group_*`,
+ * `tt_channel_*`) so Orca Bots never see raw Tuitui IDs or credentials.
  */
 export function makeOpaqueConversationKey(
   kind: ConversationKind,
@@ -170,6 +246,54 @@ export function makeOpaqueConversationKey(
   const raw = `${kind}:${(teamId ?? '').trim()}:${targetId.trim()}:${(parentPostId ?? '').trim()}`
   const hash = crypto.createHash('sha256').update(raw).digest('hex').slice(0, 16)
   return `tt_${kind}_${hash}`
+}
+
+/**
+ * Generates a deterministic opaque private reply handle (`priv_*`) for `owner-dm` mode.
+ */
+export function makePrivateReplyKey(
+  pairingRevision: string,
+  botName: string,
+  kind: 'group' | 'channel',
+  targetId: string,
+  teamId?: string,
+  parentPostId?: string
+): string {
+  const raw = JSON.stringify([
+    pairingRevision,
+    botName.trim().toLowerCase(),
+    kind,
+    (teamId ?? '').trim(),
+    targetId.trim(),
+    (parentPostId ?? '').trim()
+  ])
+  const hash = crypto.createHash('sha256').update(raw).digest('hex').slice(0, 16)
+  return `${PRIVATE_REPLY_PREFIX}${hash}`
+}
+
+/**
+ * Generates a single-message scoped conversation key (`mem_*` or `unl_*`).
+ * These keys are NEVER persisted in `conversations` or `replyHandles`.
+ */
+export function makeScopedRequestKey(
+  scope: 'group_member' | 'unlisted_group',
+  appScope: string,
+  kind: 'group' | 'channel',
+  targetId: string,
+  messageId: string,
+  teamId?: string
+): string {
+  const prefix = scope === 'group_member' ? GROUP_MEMBER_KEY_PREFIX : UNLISTED_GROUP_KEY_PREFIX
+  const raw = JSON.stringify([
+    scope,
+    appScope,
+    kind,
+    (teamId ?? '').trim(),
+    targetId.trim(),
+    messageId.trim() || crypto.randomUUID()
+  ])
+  const hash = crypto.createHash('sha256').update(raw).digest('hex').slice(0, 16)
+  return `${prefix}${hash}`
 }
 
 /**
@@ -190,10 +314,29 @@ function toImTarget(ref: Pick<BotConversationRef, 'kind' | 'targetId'>): ToTarge
   return conversationToImTarget(ref.kind, ref.targetId)
 }
 
+function extractMessageId(resp: unknown): string | undefined {
+  if (!resp || typeof resp !== 'object') return undefined
+  const rec = resp as Record<string, unknown>
+  if (typeof rec.msgid === 'string' && rec.msgid.trim()) return rec.msgid.trim()
+  if (rec.data && typeof rec.data === 'object') {
+    const data = rec.data as Record<string, unknown>
+    if (typeof data.msgid === 'string' && data.msgid.trim()) return data.msgid.trim()
+  }
+  return undefined
+}
+
 class NonRetryableWebhookError extends Error {
   constructor(message: string) {
     super(message)
     this.name = 'NonRetryableWebhookError'
+  }
+}
+
+export class BridgeForbiddenError extends Error {
+  readonly code = 'forbidden'
+  constructor(message: string) {
+    super(message)
+    this.name = 'BridgeForbiddenError'
   }
 }
 
@@ -213,27 +356,65 @@ function sanitizeFilenameSegment(raw: string): string {
 
 export class OrcaBotBridge {
   private readonly configStore: ConfigStore
+  private readonly accessControl?: AccessControl
   private readonly tuituiManager: TuituiManager
   private readonly log: (msg: string) => void
   private readonly fetchImpl: typeof fetch
   private readonly retryDelaysMs: readonly number[]
+  private readonly onPendingCountChange?: (count: number) => void
+  private readonly onStateChanged?: () => void
 
   private readonly pendingRequests = new Map<string, PendingBotRequest>()
   private readonly conversations = new Map<string, BotConversationRef>()
+  private readonly replyHandles = new Map<string, ReplyHandleBinding>()
   private readonly pendingQuestions = new Map<string, PendingBotQuestion>()
+  private selfCheck: SelfCheckInternalState | null = null
   private disposed = false
 
   constructor(options: OrcaBotBridgeOptions) {
     this.configStore = options.configStore
+    this.accessControl = options.accessControl
     this.tuituiManager = options.tuituiManager
     this.log = options.orca ? (m) => options.orca!.log(m) : () => {}
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis)
     this.retryDelaysMs = options.retryDelaysMs ?? DEFAULT_WEBHOOK_RETRY_DELAYS_MS
+    this.onPendingCountChange = options.onPendingCountChange
+    this.onStateChanged = options.onStateChanged
+  }
+
+  /**
+   * Hydrates persisted public conversation keys and `priv_` reply handles from storage so
+   * async `notify` / `ask` / `send_file` survive worker restarts.
+   */
+  async initialize(): Promise<void> {
+    const [convs, handles] = await Promise.all([
+      this.configStore.listPersistedConversations().catch(() => []),
+      this.configStore.listReplyHandles().catch(() => [])
+    ])
+    for (const c of convs) {
+      if (
+        !c.conversationKey.startsWith(GROUP_MEMBER_KEY_PREFIX) &&
+        !c.conversationKey.startsWith(UNLISTED_GROUP_KEY_PREFIX) &&
+        !c.conversationKey.startsWith(PRIVATE_REPLY_PREFIX)
+      ) {
+        this.conversations.set(c.conversationKey, c)
+      }
+    }
+    for (const h of handles) {
+      if (h.conversationKey.startsWith(PRIVATE_REPLY_PREFIX)) {
+        this.replyHandles.set(h.conversationKey, h)
+      }
+    }
   }
 
   getConversation(conversationKey: string): BotConversationRef | undefined {
     const ref = this.conversations.get(conversationKey)
     return ref ? { ...ref } : undefined
+  }
+
+  getReplyHandle(conversationKey: string): ReplyHandleBinding | undefined {
+    const handle = this.replyHandles.get(conversationKey)
+    return handle ? { ...handle } : undefined
   }
 
   getPendingRequest(requestId: string): Omit<PendingBotRequest, 'timer'> | undefined {
@@ -246,11 +427,54 @@ export class OrcaBotBridge {
   getPendingCount(): number {
     let count = 0
     for (const req of this.pendingRequests.values()) {
-      if (!req.completed && !req.timedOut) {
+      if (!req.completed && !req.timedOut && !req.memberRevoked && !req.unlistedRevoked) {
         count += 1
       }
     }
     return count
+  }
+
+  getSelfCheckSnapshot(): SelfCheckSnapshot | undefined {
+    if (!this.selfCheck) return undefined
+    return {
+      state: this.selfCheck.state,
+      targetAccount: this.selfCheck.targetAccount,
+      sentAt: this.selfCheck.sentAt,
+      ...(this.selfCheck.confirmedAt !== undefined
+        ? { confirmedAt: this.selfCheck.confirmedAt }
+        : {}),
+      ...(this.selfCheck.latencyMs !== undefined ? { latencyMs: this.selfCheck.latencyMs } : {}),
+      ...(this.selfCheck.error ? { error: this.selfCheck.error } : {})
+    }
+  }
+
+  /**
+   * Re-evaluates all active requests against current settings and permanently revokes
+   * any `group_member` (`mem_`), `unlistedGroup` (`unl_`), or `ownerDm` requests whose
+   * policy/pairing has been narrowed or revoked.
+   */
+  async closeRevokedScopedRequests(opts?: { all?: boolean }): Promise<number> {
+    const settings = await this.configStore.getSettings()
+    let revokedCount = 0
+    for (const req of this.pendingRequests.values()) {
+      if (req.completed) continue
+      const refusal = opts?.all
+        ? req.senderRole === 'group_member' || req.unlistedGroup || req.ownerDm
+          ? 'forbidden: revoked'
+          : null
+        : this.scopedAccessRefusal(req, settings)
+      if (refusal) {
+        if (req.senderRole === 'group_member') req.memberRevoked = true
+        if (req.unlistedGroup) req.unlistedRevoked = true
+        if (req.ownerDm) req.unlistedRevoked = true
+        this.clearRequestTimer(req)
+        revokedCount += 1
+      }
+    }
+    if (revokedCount > 0) {
+      this.emitPendingCount()
+    }
+    return revokedCount
   }
 
   /**
@@ -293,28 +517,91 @@ export class OrcaBotBridge {
 
     const settings = await this.configStore.getSettings()
     const dynamicSecrets = await this.configStore.getAllDynamicSecrets()
+    const appScope = buildAppScope(settings.apiBaseUrl, settings.appId)
+    const routeRev = routeFingerprint(route.name, parsedUrl.toString())
     const requestId = `req_${crypto.randomUUID().replace(/-/g, '')}`
-    const conversationKey = makeOpaqueConversationKey(
-      opts.kind,
-      opts.targetId,
-      opts.teamId,
-      opts.parentPostId
-    )
     const now = Date.now()
     const chatName = (opts.chatName ?? '').trim() || opts.kind
     const senderName = (opts.senderName ?? '').trim() || opts.senderAccount
 
-    const convRef: BotConversationRef = {
-      conversationKey,
-      kind: opts.kind,
-      targetId: opts.targetId,
-      ...(opts.teamId ? { teamId: opts.teamId } : {}),
-      ...(opts.parentPostId ? { parentPostId: opts.parentPostId } : {}),
-      chatName,
-      botName: route.name,
-      updatedAt: now
+    // Determine key namespace and delivery visibility
+    let conversationKey: string
+    let ownerDm: OwnerDmDelivery | undefined = opts.ownerDmOverride
+
+    const isGroupOrChannel = opts.kind === 'group' || opts.kind === 'channel'
+    if (opts.conversationKeyOverride) {
+      conversationKey = opts.conversationKeyOverride
+    } else if (opts.senderRole === 'group_member' && isGroupOrChannel) {
+      conversationKey = makeScopedRequestKey(
+        'group_member',
+        appScope,
+        opts.kind as 'group' | 'channel',
+        opts.targetId,
+        opts.messageId ?? requestId,
+        opts.teamId
+      )
+    } else if (opts.unlistedGroup && isGroupOrChannel) {
+      conversationKey = makeScopedRequestKey(
+        'unlisted_group',
+        appScope,
+        opts.kind as 'group' | 'channel',
+        opts.targetId,
+        opts.messageId ?? requestId,
+        opts.teamId
+      )
+      if (settings.groupReplyMode === 'owner-dm' && opts.senderRole === 'admin') {
+        ownerDm = {
+          account: opts.senderAccount,
+          pairingRevision: ownerPairingRevision(appScope, opts.senderAccount)
+        }
+      }
+    } else if (
+      isGroupOrChannel &&
+      settings.groupReplyMode === 'owner-dm' &&
+      opts.senderRole === 'admin'
+    ) {
+      const pairingRevision = ownerPairingRevision(appScope, opts.senderAccount)
+      conversationKey = makePrivateReplyKey(
+        pairingRevision,
+        route.name,
+        opts.kind as 'group' | 'channel',
+        opts.targetId,
+        opts.teamId,
+        opts.parentPostId
+      )
+      ownerDm = { account: opts.senderAccount, pairingRevision }
+      await this.registerReplyHandle({
+        conversationKey,
+        visibility: 'owner-dm',
+        sourceKind: opts.kind as 'group' | 'channel',
+        sourceTargetId: opts.targetId,
+        ...(opts.teamId ? { sourceTeamId: opts.teamId } : {}),
+        ...(opts.parentPostId ? { sourceParentPostId: opts.parentPostId } : {}),
+        sourceChatName: chatName,
+        ownerAccount: opts.senderAccount,
+        pairingRevision,
+        targetBot: route.name,
+        updatedAt: now
+      })
+    } else {
+      conversationKey = makeOpaqueConversationKey(
+        opts.kind,
+        opts.targetId,
+        opts.teamId,
+        opts.parentPostId
+      )
+      await this.registerConversation({
+        conversationKey,
+        kind: opts.kind,
+        targetId: opts.targetId,
+        ...(opts.teamId ? { teamId: opts.teamId } : {}),
+        ...(opts.parentPostId ? { parentPostId: opts.parentPostId } : {}),
+        chatName,
+        botName: route.name,
+        appScope,
+        updatedAt: now
+      })
     }
-    this.registerConversation(convRef)
 
     const payload: BotDispatchPayload = {
       request_id: requestId,
@@ -341,33 +628,41 @@ export class OrcaBotBridge {
       requestId,
       conversationKey,
       botName: route.name,
+      appScope,
+      routeRevision: routeRev,
       kind: opts.kind,
       targetId: opts.targetId,
       ...(opts.teamId ? { teamId: opts.teamId } : {}),
       ...(opts.parentPostId ? { parentPostId: opts.parentPostId } : {}),
+      chatName,
       ...(opts.messageId ? { sourceMessageId: opts.messageId } : {}),
       senderAccount: opts.senderAccount,
       senderName,
       senderRole: opts.senderRole,
+      ...(ownerDm ? { ownerDm } : {}),
+      ...(opts.unlistedGroup ? { unlistedGroup: true } : {}),
       createdAt: now,
       timedOut: false,
       completed: false,
       timer: null
     }
 
-    // Register BEFORE posting so fast synchronous MCP callbacks find the request immediately.
     pending.timer = setTimeout(() => {
       void this.handleRequestTimeout(requestId, settings.botRequestTimeoutSec)
     }, timeoutMs)
     pending.timer.unref?.()
     this.pendingRequests.set(requestId, pending)
-    this.pruneTimedOutRequests()
+    this.pruneFinishedRequests()
+    this.emitPendingCount()
 
     try {
-      await this.postWithRetry(parsedUrl.toString(), payload, dynamicSecrets)
+      await this.postWithRetry(parsedUrl.toString(), payload, dynamicSecrets, () =>
+        this.canAttemptPendingRequest(pending)
+      )
     } catch (err) {
       this.clearRequestTimer(pending)
       this.pendingRequests.delete(requestId)
+      this.emitPendingCount()
       const safeError = sanitizeBridgeError(err, [...dynamicSecrets, webhookUrl])
       this.log(`[bot-bridge] Webhook dispatch failed for ${route.name} (${requestId}): ${safeError}`)
       await this.configStore
@@ -384,8 +679,16 @@ export class OrcaBotBridge {
         ok: false,
         requestId,
         conversationKey,
+        ...(ownerDm ? { ownerDm: true } : {}),
         error: `调用 Orca Bot "${route.name}" 失败：${safeError}`
       }
+    }
+
+    // Optional native Tuitui Agent panel report on dispatch (never report publicly for owner-dm)
+    if (settings.enableAgentReport && !ownerDm) {
+      void this.reportAgentEventSafe(pending, 'message_received', {
+        text: truncateText(payload.text, 500, 'head').text
+      })
     }
 
     await this.configStore
@@ -401,7 +704,8 @@ export class OrcaBotBridge {
     return {
       ok: true,
       requestId,
-      conversationKey
+      conversationKey,
+      ...(ownerDm ? { ownerDm: true } : {})
     }
   }
 
@@ -414,13 +718,34 @@ export class OrcaBotBridge {
     if (!pending) {
       throw new Error(`Unknown or expired request_id: ${params.request_id}`)
     }
+    if (pending.senderRole === 'group_member') {
+      throw new BridgeForbiddenError(
+        'forbidden: progress updates are disabled for read-only group member requests'
+      )
+    }
+
+    const settings = await this.configStore.getSettings()
+    const refusal = this.scopedAccessRefusal(pending, settings)
+    if (refusal) {
+      this.markRevoked(pending)
+      throw new BridgeForbiddenError(refusal)
+    }
 
     const secrets = await this.configStore.getAllDynamicSecrets()
     const safeText = redactSecrets(params.text.trim(), secrets)
     const stagePart = params.stage?.trim() ? ` · ${params.stage.trim()}` : ''
-    const formatted = `⏳ [${pending.botName}${stagePart}] ${safeText}`
+    const header = pending.ownerDm
+      ? `⏳ [${pending.botName}${stagePart} · 来自 ${pending.chatName}] `
+      : `⏳ [${pending.botName}${stagePart}] `
+    const formatted = `${header}${safeText}`
 
-    await this.sendTextToRef(pending, formatted)
+    await this.deliverTextForRequest(pending, formatted)
+
+    if (settings.enableAgentReport && !pending.ownerDm) {
+      void this.reportAgentEventSafe(pending, 'llm_output', {
+        text: truncateText(safeText, 500, 'head').text
+      })
+    }
 
     return { ok: true, request_id: params.request_id }
   }
@@ -433,25 +758,60 @@ export class OrcaBotBridge {
       throw new Error(`Unknown or expired request_id: ${params.request_id}`)
     }
 
+    const settings = await this.configStore.getSettings()
+    const refusal = this.scopedAccessRefusal(pending, settings)
+    if (refusal) {
+      this.markRevoked(pending)
+      throw new BridgeForbiddenError(refusal)
+    }
+
     const wasTimedOut = pending.timedOut
     this.clearRequestTimer(pending)
     pending.completed = true
     this.pendingRequests.delete(params.request_id)
+    this.emitPendingCount()
 
     const secrets = await this.configStore.getAllDynamicSecrets()
     const safeAnswer = redactSecrets(params.answer.trim(), secrets)
-    const deliveredText = wasTimedOut
-      ? `ℹ️ [${pending.botName} 延迟回复]\n\n${safeAnswer}`
-      : safeAnswer
+
+    let deliveredText = safeAnswer
+    if (pending.ownerDm) {
+      const originHeader = `🔒 **[私密回复 · 来自 ${pending.chatName}]**`
+      deliveredText = wasTimedOut
+        ? `${originHeader}\nℹ️ [${pending.botName} 延迟回复]\n\n${safeAnswer}`
+        : `${originHeader}\n\n${safeAnswer}`
+    } else if (wasTimedOut) {
+      deliveredText = `ℹ️ [${pending.botName} 延迟回复]\n\n${safeAnswer}`
+    }
+
     const filename = `${sanitizeFilenameSegment(pending.botName)}-reply.md`
 
-    await this.sendMarkdownToRef(pending, deliveredText, {
+    await this.deliverMarkdownForRequest(pending, deliveredText, {
       filename,
-      // If late after timeout, deliver as a brand new message rather than referencing the old one
-      referenceMessageId: wasTimedOut ? undefined : pending.sourceMessageId
+      referenceMessageId: wasTimedOut || pending.ownerDm ? undefined : pending.sourceMessageId
     })
 
-    await this.flipEmojiDone(pending)
+    if (!pending.ownerDm) {
+      await this.flipEmojiDone(pending)
+    }
+
+    // Record durable route verification for this (appScope, botName, webhookUrl)
+    await this.configStore
+      .recordRouteVerification(
+        scopedRouteKey(pending.appScope, pending.routeRevision),
+        pending.botName
+      )
+      .catch(() => {})
+    this.onStateChanged?.()
+
+    if (settings.enableAgentReport && !pending.ownerDm) {
+      void this.reportAgentEventSafe(pending, 'llm_output', {
+        text: truncateText(safeAnswer, 500, 'head').text
+      })
+      void this.reportAgentEventSafe(pending, 'agent_end', {
+        text: 'completed'
+      })
+    }
 
     await this.configStore
       .appendAuditLog({
@@ -473,22 +833,41 @@ export class OrcaBotBridge {
       throw new Error(`Unknown or expired request_id: ${params.request_id}`)
     }
 
+    const settings = await this.configStore.getSettings()
+    const refusal = this.scopedAccessRefusal(pending, settings)
+    if (refusal) {
+      this.markRevoked(pending)
+      throw new BridgeForbiddenError(refusal)
+    }
+
     const wasTimedOut = pending.timedOut
     this.clearRequestTimer(pending)
     pending.completed = true
     this.pendingRequests.delete(params.request_id)
+    this.emitPendingCount()
 
     const secrets = await this.configStore.getAllDynamicSecrets()
     const safeErr = sanitizeBridgeError(params.error, secrets)
-    const prefix = wasTimedOut ? `❌ [${pending.botName} 延迟失败通知]` : `❌ [${pending.botName}]`
+    const originTag = pending.ownerDm ? ` · 来自 ${pending.chatName}` : ''
+    const prefix = wasTimedOut
+      ? `❌ [${pending.botName}${originTag} 延迟失败通知]`
+      : `❌ [${pending.botName}${originTag}]`
     const message = `${prefix} 处理失败：${safeErr}`
 
-    await this.sendMarkdownToRef(pending, message, {
+    await this.deliverMarkdownForRequest(pending, message, {
       filename: `${sanitizeFilenameSegment(pending.botName)}-error.log`,
-      referenceMessageId: wasTimedOut ? undefined : pending.sourceMessageId
+      referenceMessageId: wasTimedOut || pending.ownerDm ? undefined : pending.sourceMessageId
     })
 
-    await this.clearPendingEmoji(pending)
+    if (!pending.ownerDm) {
+      await this.clearPendingEmoji(pending)
+    }
+
+    if (settings.enableAgentReport && !pending.ownerDm) {
+      void this.reportAgentEventSafe(pending, 'agent_end', {
+        text: truncateText(safeErr, 300, 'head').text
+      })
+    }
 
     await this.configStore
       .appendAuditLog({
@@ -506,10 +885,9 @@ export class OrcaBotBridge {
   async handleAsk(
     params: BridgeAskParams
   ): Promise<{ ok: true; question_id: string; conversation_key: string }> {
-    const conv = this.conversations.get(params.conversation_key)
-    if (!conv) {
-      throw new Error(`Unknown conversation_key: ${params.conversation_key}`)
-    }
+    this.assertNotScopedKey(params.conversation_key)
+    const settings = await this.configStore.getSettings()
+    const resolved = await this.resolveProactiveTarget(params.conversation_key, settings)
 
     const normalizedOptions: Array<{ label: string; detail?: string }> = params.options
       .map((item) => {
@@ -533,32 +911,31 @@ export class OrcaBotBridge {
     const detailLines = normalizedOptions
       .filter((o) => o.detail)
       .map((o) => `- **${o.label}**: ${o.detail}`)
+    const baseQuestion = resolved.sourceLabel
+      ? `[来自 ${resolved.sourceLabel}]\n${params.question.trim()}`
+      : params.question.trim()
     const fullQuestion =
-      detailLines.length > 0
-        ? `${params.question.trim()}\n\n${detailLines.join('\n')}`
-        : params.question.trim()
+      detailLines.length > 0 ? `${baseQuestion}\n\n${detailLines.join('\n')}` : baseQuestion
 
     let sentMessageId: string | undefined
-    const imTarget = toImTarget(conv)
 
-    if (imTarget) {
+    if (resolved.imTarget) {
       const card = buildBotDecisionCard({
         askId: questionId,
         conversationKey: params.conversation_key,
-        botName: conv.botName,
+        botName: resolved.botName,
         question: fullQuestion,
         options: normalizedOptions.map((o) => o.label),
         dynamicSecrets: secrets
       })
-      const resp = await this.tuituiManager.sendInteractive(imTarget, card)
-      sentMessageId = typeof resp.msgid === 'string' ? resp.msgid : undefined
-    } else if (conv.kind === 'channel' && conv.teamId) {
-      // Teams channels do not support IM interactive cards; render a Markdown prompt instead
+      const resp = await this.tuituiManager.sendInteractive(resolved.imTarget, card)
+      sentMessageId = extractMessageId(resp)
+    } else if (resolved.teamsTarget) {
       const optionLines = normalizedOptions.map((o, idx) =>
         o.detail ? `${idx + 1}. **${o.label}** — ${o.detail}` : `${idx + 1}. **${o.label}**`
       )
       const text = [
-        `🤖 **${conv.botName} 请求确认** (ID: \`${questionId}\`)`,
+        `🤖 **${resolved.botName} 请求确认** (ID: \`${questionId}\`)`,
         '',
         redactSecrets(params.question.trim(), secrets),
         '',
@@ -566,7 +943,9 @@ export class OrcaBotBridge {
         '',
         '请直接在本帖下回复您的选择。'
       ].join('\n')
-      await this.sendMarkdownToRef(conv, text)
+      await this.tuituiManager.sendMarkdownOrAttachment(null, text, {
+        teamsTarget: resolved.teamsTarget
+      })
     } else {
       throw new Error(`Unsupported conversation target for key: ${params.conversation_key}`)
     }
@@ -574,7 +953,7 @@ export class OrcaBotBridge {
     this.pendingQuestions.set(questionId, {
       questionId,
       conversationKey: params.conversation_key,
-      botName: conv.botName,
+      botName: resolved.botName,
       question: params.question.trim(),
       options: normalizedOptions,
       ...(sentMessageId ? { messageId: sentMessageId } : {}),
@@ -588,7 +967,7 @@ export class OrcaBotBridge {
         level: 'info',
         category: 'bot-bridge',
         conversationId: params.conversation_key,
-        message: `Orca Bot "${conv.botName}" sent decision card (${questionId})`
+        message: `Orca Bot "${resolved.botName}" sent decision card (${questionId})`
       })
       .catch(() => {})
 
@@ -602,24 +981,34 @@ export class OrcaBotBridge {
   async handleNotify(
     params: BridgeNotifyParams
   ): Promise<{ ok: true; conversation_key: string }> {
-    const conv = this.conversations.get(params.conversation_key)
-    if (!conv) {
-      throw new Error(`Unknown conversation_key: ${params.conversation_key}`)
-    }
+    this.assertNotScopedKey(params.conversation_key)
+    const settings = await this.configStore.getSettings()
+    const resolved = await this.resolveProactiveTarget(params.conversation_key, settings)
 
     const secrets = await this.configStore.getAllDynamicSecrets()
     const safeText = redactSecrets(params.text.trim(), secrets)
+    const body = resolved.sourceLabel
+      ? `🔒 **[私密推送 · 来自 ${resolved.sourceLabel}]**\n\n${safeText}`
+      : safeText
+    const filename = `${sanitizeFilenameSegment(resolved.botName)}-notify.md`
 
-    await this.sendMarkdownToRef(conv, safeText, {
-      filename: `${sanitizeFilenameSegment(conv.botName)}-notify.md`
-    })
+    if (resolved.imTarget) {
+      await this.tuituiManager.sendMarkdownOrAttachment(resolved.imTarget, body, { filename })
+    } else if (resolved.teamsTarget) {
+      await this.tuituiManager.sendMarkdownOrAttachment(null, body, {
+        filename,
+        teamsTarget: resolved.teamsTarget
+      })
+    } else {
+      throw new Error(`Unsupported conversation target for key: ${params.conversation_key}`)
+    }
 
     await this.configStore
       .appendAuditLog({
         level: 'info',
         category: 'bot-bridge',
         conversationId: params.conversation_key,
-        message: `Orca Bot "${conv.botName}" delivered async notification`
+        message: `Orca Bot "${resolved.botName}" delivered async notification`
       })
       .catch(() => {})
 
@@ -629,10 +1018,9 @@ export class OrcaBotBridge {
   async handleSendFile(
     params: BridgeSendFileParams
   ): Promise<{ ok: true; conversation_key: string; filename: string }> {
-    const conv = this.conversations.get(params.conversation_key)
-    if (!conv) {
-      throw new Error(`Unknown conversation_key: ${params.conversation_key}`)
-    }
+    this.assertNotScopedKey(params.conversation_key)
+    const settings = await this.configStore.getSettings()
+    const resolved = await this.resolveProactiveTarget(params.conversation_key, settings)
 
     let safeFile: Awaited<ReturnType<typeof readSafeLocalFile>>
     try {
@@ -659,25 +1047,29 @@ export class OrcaBotBridge {
 
     const { filename, bytes: fileBytes } = safeFile
     const secrets = await this.configStore.getAllDynamicSecrets()
-    const safeCaption = params.caption?.trim()
+    const rawCaption = params.caption?.trim()
       ? redactSecrets(params.caption.trim(), secrets)
       : undefined
+    const safeCaption = resolved.sourceLabel
+      ? rawCaption
+        ? `🔒 [来自 ${resolved.sourceLabel}] ${rawCaption}`
+        : `🔒 [来自 ${resolved.sourceLabel}]`
+      : rawCaption
 
-    const imTarget = toImTarget(conv)
-    if (imTarget) {
+    if (resolved.imTarget) {
       if (safeCaption) {
-        await client.im.sendText({ to: imTarget, text: safeCaption })
+        await client.im.sendText({ to: resolved.imTarget, text: safeCaption })
       }
       await client.im.sendFile({
-        to: imTarget,
+        to: resolved.imTarget,
         source: { data: fileBytes, filename },
         filename
       })
-    } else if (conv.kind === 'channel' && conv.teamId) {
+    } else if (resolved.teamsTarget) {
       await client.teams.sendFile({
-        teamId: conv.teamId,
-        channelId: conv.targetId,
-        parentId: conv.parentPostId,
+        teamId: resolved.teamsTarget.teamId,
+        channelId: resolved.teamsTarget.channelId,
+        parentId: resolved.teamsTarget.parentId,
         text: safeCaption,
         source: { data: fileBytes, filename },
         filename
@@ -691,7 +1083,7 @@ export class OrcaBotBridge {
         level: 'info',
         category: 'bot-bridge',
         conversationId: params.conversation_key,
-        message: `Orca Bot "${conv.botName}" uploaded file "${filename}"`
+        message: `Orca Bot "${resolved.botName}" uploaded file "${filename}"`
       })
       .catch(() => {})
 
@@ -703,6 +1095,135 @@ export class OrcaBotBridge {
   }
 
   // ---------------------------------------------------------------------------
+  // Private DM Self-Check Card (Does NOT wake any Bot)
+  // ---------------------------------------------------------------------------
+
+  async sendSelfCheck(
+    adminAccount?: string
+  ): Promise<{ ok: true; selfCheck: SelfCheckSnapshot } | { ok: false; error: string; selfCheck?: SelfCheckSnapshot }> {
+    const settings = await this.configStore.getSettings()
+    const admins = parseAccessList(settings.adminAccounts)
+    const targetAdmin =
+      (adminAccount?.trim() &&
+      admins.some((a) => a.toLowerCase() === adminAccount.trim().toLowerCase())
+        ? adminAccount.trim()
+        : admins[0]) ?? ''
+
+    if (!targetAdmin) {
+      return { ok: false, error: '尚未配置管理员账号，请先通过 /pair 认领管理员后再自检。' }
+    }
+    if (!this.tuituiManager.getClient()) {
+      return { ok: false, error: '推推长连接尚未在线，请先连接后再发送自检卡。' }
+    }
+
+    const appScope = buildAppScope(settings.apiBaseUrl, settings.appId)
+    const pairingRevision = ownerPairingRevision(appScope, targetAdmin)
+    const probeId = `probe_${crypto.randomBytes(6).toString('hex')}`
+    const sentAt = Date.now()
+
+    try {
+      const card = buildSelfCheckCard({ probeId })
+      const resp = await this.tuituiManager.sendInteractive({ accounts: [targetAdmin] }, card)
+      const messageId = extractMessageId(resp)
+
+      this.selfCheck = {
+        probeId,
+        targetAccount: targetAdmin,
+        pairingRevision,
+        ...(messageId ? { messageId } : {}),
+        state: 'sent',
+        sentAt
+      }
+
+      await this.configStore
+        .appendAuditLog({
+          level: 'info',
+          category: 'card',
+          message: `Sent DM self-check card (${probeId})`
+        })
+        .catch(() => {})
+
+      this.onStateChanged?.()
+      return { ok: true, selfCheck: this.getSelfCheckSnapshot()! }
+    } catch (err) {
+      const safeErr = sanitizeBridgeError(err, this.configStore.getCachedDynamicSecrets())
+      this.selfCheck = {
+        probeId,
+        targetAccount: targetAdmin,
+        pairingRevision,
+        state: 'failed',
+        sentAt,
+        error: safeErr
+      }
+      this.onStateChanged?.()
+      return { ok: false, error: safeErr, selfCheck: this.getSelfCheckSnapshot() }
+    }
+  }
+
+  async handleSelfCheckAction(
+    payload: InteractiveCardActionPayload,
+    sender: BotCardActionSender,
+    context?: BotCardActionContext
+  ): Promise<{ ok: boolean; latencyMs?: number; error?: string }> {
+    const current = this.selfCheck
+    if (!current || current.state !== 'sent') {
+      return { ok: false, error: '当前没有等待确认的自检卡。' }
+    }
+    if (sender.role !== 'admin') {
+      return { ok: false, error: '仅管理员可确认私聊自检卡。' }
+    }
+    const probeId = payload.rid?.trim()
+    if (!probeId || probeId !== current.probeId) {
+      return { ok: false, error: '自检卡编号不匹配或已过期。' }
+    }
+    if (sender.account.trim().toLowerCase() !== current.targetAccount.toLowerCase()) {
+      return { ok: false, error: '只能由接收该自检卡的管理员本人确认。' }
+    }
+    if (current.messageId && context?.messageId && current.messageId !== context.messageId) {
+      return { ok: false, error: '自检卡消息 ID 不匹配。' }
+    }
+
+    const settings = await this.configStore.getSettings()
+    const liveRev = ownerPairingRevision(
+      buildAppScope(settings.apiBaseUrl, settings.appId),
+      current.targetAccount
+    )
+    if (liveRev !== current.pairingRevision) {
+      return { ok: false, error: '应用凭据或管理员配对已变更，请重新发送自检卡。' }
+    }
+
+    const confirmedAt = Date.now()
+    const latencyMs = Math.max(0, confirmedAt - current.sentAt)
+    current.state = 'confirmed'
+    current.confirmedAt = confirmedAt
+    current.latencyMs = latencyMs
+    current.error = undefined
+
+    const imTarget: ToTarget = context?.toTarget ?? { accounts: [current.targetAccount] }
+    const cardMsgId = context?.messageId ?? current.messageId
+    if (cardMsgId) {
+      await this.tuituiManager
+        .modifyInteractive(
+          imTarget,
+          cardMsgId,
+          buildSelfCheckCard({ probeId: current.probeId, latencyMs })
+        )
+        .catch(() => {})
+    }
+
+    await this.configStore
+      .appendAuditLog({
+        level: 'info',
+        category: 'card',
+        message: `Confirmed DM self-check card (${current.probeId}) in ${latencyMs}ms`
+      })
+      .catch(() => {})
+
+    this.onStateChanged?.()
+    return { ok: true, latencyMs }
+  }
+
+  // ---------------------------------------------------------------------------
   // Interactive Card Action Callback (`bot_choice` / `bot_answer`)
   // ---------------------------------------------------------------------------
 
@@ -711,6 +1232,10 @@ export class OrcaBotBridge {
     sender: BotCardActionSender,
     context?: BotCardActionContext
   ): Promise<DispatchToBotResult> {
+    if (sender.role !== 'admin' && sender.role !== 'operator') {
+      return { ok: false, error: '仅授权管理员或操作员可提交决策卡片。' }
+    }
+
     const questionId = payload.rid?.trim()
     const selectedOption = payload.opt?.trim() || payload.txt?.trim() || ''
     const question = questionId ? this.pendingQuestions.get(questionId) : undefined
@@ -719,14 +1244,32 @@ export class OrcaBotBridge {
     if (!selectedOption) {
       return { ok: false, error: '未识别到有效选项。' }
     }
-
-    const conv = conversationKey ? this.conversations.get(conversationKey) : undefined
-    if (!conv) {
+    if (!conversationKey) {
       return { ok: false, error: '对应的 Orca Bot 会话已过期，请重新发起对话。' }
     }
 
+    const settings = await this.configStore.getSettings()
+    let resolved: Awaited<ReturnType<OrcaBotBridge['resolveProactiveTarget']>>
+    try {
+      this.assertNotScopedKey(conversationKey)
+      resolved = await this.resolveProactiveTarget(conversationKey, settings)
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : '对应的 Orca Bot 会话已失效或无权访问。'
+      }
+    }
+
+    // For private reply handles, ONLY the paired owner account may click its decision card
+    if (
+      resolved.replyHandle &&
+      sender.account.trim().toLowerCase() !== resolved.replyHandle.ownerAccount.toLowerCase()
+    ) {
+      return { ok: false, error: '该私密决策卡仅限对应管理员本人操作。' }
+    }
+
     const actorLabel = sender.name ? `${sender.name} (${sender.account})` : sender.account
-    const imTarget = context?.toTarget ?? toImTarget(conv)
+    const imTarget = context?.toTarget ?? resolved.imTarget
     const cardMsgId = context?.messageId ?? question?.messageId
 
     if (question?.answered) {
@@ -735,7 +1278,7 @@ export class OrcaBotBridge {
           .modifyInteractive(
             imTarget,
             cardMsgId,
-            buildLockedCard(`🤖 ${conv.botName} 确认已完成`, '该决策卡片已处理')
+            buildLockedCard(`🤖 ${resolved.botName} 确认已完成`, '该决策卡片已处理')
           )
           .catch(() => {})
       }
@@ -752,7 +1295,7 @@ export class OrcaBotBridge {
           imTarget,
           cardMsgId,
           buildLockedCard(
-            `🤖 ${conv.botName} 确认已提交`,
+            `🤖 ${resolved.botName} 确认已提交`,
             `✅ ${actorLabel} 选择了：${selectedOption}`,
             question ? truncateText(question.question, 300, 'head').text : undefined
           )
@@ -762,7 +1305,10 @@ export class OrcaBotBridge {
 
     const secrets = await this.configStore.getAllDynamicSecrets()
     const refContext = question
-      ? wrapReferenceContext(`Original Bot Question (${question.questionId}):\n${question.question}`, secrets)
+      ? wrapReferenceContext(
+          `Original Bot Question (${question.questionId}):\n${question.question}`,
+          secrets
+        )
       : ''
     const userBlock = formatUserRequestBlock(
       `Selected card option: ${selectedOption}`,
@@ -773,17 +1319,40 @@ export class OrcaBotBridge {
     )
     const promptText = refContext ? `${refContext}\n\n${userBlock}` : userBlock
 
+    const targetMeta = resolved.replyHandle
+      ? {
+          kind: resolved.replyHandle.sourceKind as ConversationKind,
+          targetId: resolved.replyHandle.sourceTargetId,
+          teamId: resolved.replyHandle.sourceTeamId,
+          parentPostId: resolved.replyHandle.sourceParentPostId,
+          chatName: resolved.replyHandle.sourceChatName || resolved.replyHandle.sourceKind,
+          ownerDmOverride: {
+            account: resolved.replyHandle.ownerAccount,
+            pairingRevision: resolved.replyHandle.pairingRevision
+          }
+        }
+      : {
+          kind: resolved.publicConv!.kind,
+          targetId: resolved.publicConv!.targetId,
+          teamId: resolved.publicConv!.teamId,
+          parentPostId: resolved.publicConv!.parentPostId,
+          chatName: resolved.publicConv!.chatName,
+          ownerDmOverride: undefined
+        }
+
     const dispatchRes = await this.dispatchToBot({
-      botName: conv.botName,
-      kind: conv.kind,
-      targetId: conv.targetId,
-      teamId: conv.teamId,
-      parentPostId: conv.parentPostId,
-      chatName: conv.chatName,
+      botName: resolved.botName,
+      kind: targetMeta.kind,
+      targetId: targetMeta.targetId,
+      teamId: targetMeta.teamId,
+      parentPostId: targetMeta.parentPostId,
+      chatName: targetMeta.chatName,
       messageId: cardMsgId,
       senderAccount: sender.account,
       senderName: sender.name,
       senderRole: sender.role,
+      conversationKeyOverride: conversationKey,
+      ownerDmOverride: targetMeta.ownerDmOverride,
       text: promptText,
       source: 'card_action',
       action: 'answer',
@@ -793,117 +1362,315 @@ export class OrcaBotBridge {
 
     if (!dispatchRes.ok && imTarget) {
       await this.tuituiManager
-        .sendMarkdownOrAttachment(imTarget, `❌ 回调 Orca Bot 失败：${dispatchRes.error ?? '未知错误'}`)
+        .sendMarkdownOrAttachment(
+          imTarget,
+          `❌ 回调 Orca Bot 失败：${dispatchRes.error ?? '未知错误'}`
+        )
         .catch(() => {})
     }
 
     return dispatchRes
   }
 
-  /**
-   * Clears all active request timeout timers and releases in-memory state.
-   */
   dispose(): void {
     this.disposed = true
     for (const pending of this.pendingRequests.values()) {
       this.clearRequestTimer(pending)
     }
     this.pendingRequests.clear()
-    this.pendingQuestions.clear()
     this.conversations.clear()
+    this.replyHandles.clear()
+    this.pendingQuestions.clear()
+    this.selfCheck = null
+    this.emitPendingCount()
   }
 
   // ---------------------------------------------------------------------------
-  // Internals
+  // Policy & Target Resolution Internals
   // ---------------------------------------------------------------------------
+
+  private assertNotScopedKey(conversationKey: string): void {
+    if (
+      conversationKey.startsWith(GROUP_MEMBER_KEY_PREFIX) ||
+      conversationKey.startsWith(UNLISTED_GROUP_KEY_PREFIX)
+    ) {
+      throw new BridgeForbiddenError(
+        'forbidden: scoped read-only or unlisted conversation key cannot be used for ask/notify/send_file'
+      )
+    }
+  }
+
+  private privatePairingRefusal(
+    ownerAccount: string,
+    pairingRevision: string,
+    settings: PluginSettings
+  ): string | null {
+    const admins = parseAccessList(settings.adminAccounts).map((a) => a.toLowerCase())
+    if (!admins.includes(ownerAccount.trim().toLowerCase())) {
+      return 'forbidden: paired admin account was removed'
+    }
+    const currentRev = ownerPairingRevision(
+      buildAppScope(settings.apiBaseUrl, settings.appId),
+      ownerAccount
+    )
+    if (currentRev !== pairingRevision) {
+      return 'forbidden: Tuitui app scope or pairing changed'
+    }
+    return null
+  }
+
+  private ownerDmGroupWriteRefusal(kind: ConversationKind, settings: PluginSettings): string | null {
+    if ((kind === 'group' || kind === 'channel') && settings.groupReplyMode === 'owner-dm') {
+      return 'forbidden: groupReplyMode is owner-dm; proactive public group/channel writes are disabled'
+    }
+    return null
+  }
+
+  private scopedAccessRefusal(req: PendingBotRequest, settings: PluginSettings): string | null {
+    if (req.memberRevoked) {
+      return 'forbidden: group member request was revoked'
+    }
+    if (req.unlistedRevoked) {
+      return 'forbidden: request access was revoked'
+    }
+
+    const currentScope = buildAppScope(settings.apiBaseUrl, settings.appId)
+    if (req.appScope !== currentScope) {
+      return 'forbidden: Tuitui app scope changed'
+    }
+
+    if (req.ownerDm) {
+      const dmRefusal = this.privatePairingRefusal(
+        req.ownerDm.account,
+        req.ownerDm.pairingRevision,
+        settings
+      )
+      if (dmRefusal) return dmRefusal
+    }
+
+    if (req.senderRole === 'group_member' && (req.kind === 'group' || req.kind === 'channel')) {
+      if (settings.groupReplyMode !== 'in-place') {
+        return 'forbidden: groupReplyMode switched away from in-place'
+      }
+      const allowlisted = this.accessControl
+        ? this.accessControl.isGroupOrChannelAllowlisted(req.kind, req.targetId, req.teamId, settings)
+        : true
+      if (!allowlisted) {
+        return 'forbidden: target removed from allowlist'
+      }
+      if (
+        !isGroupMemberOptedIn({
+          kind: req.kind,
+          targetId: req.targetId,
+          teamId: req.teamId,
+          userAccount: req.senderAccount,
+          settings
+        })
+      ) {
+        return 'forbidden: group member read-only access revoked'
+      }
+    }
+
+    if (req.unlistedGroup) {
+      if (!settings.allowOwnerInUnlistedGroups) {
+        return 'forbidden: allowOwnerInUnlistedGroups disabled'
+      }
+      const admins = parseAccessList(settings.adminAccounts).map((a) => a.toLowerCase())
+      if (!admins.includes(req.senderAccount.trim().toLowerCase())) {
+        return 'forbidden: sender is no longer an admin'
+      }
+    }
+
+    return null
+  }
+
+  private markRevoked(req: PendingBotRequest): void {
+    if (req.senderRole === 'group_member') req.memberRevoked = true
+    if (req.unlistedGroup || req.ownerDm) req.unlistedRevoked = true
+    this.clearRequestTimer(req)
+    this.emitPendingCount()
+  }
+
+  private canAttemptPendingRequest(req: PendingBotRequest): boolean {
+    if (this.disposed || req.completed || req.memberRevoked || req.unlistedRevoked) {
+      return false
+    }
+    return true
+  }
+
+  private async resolveProactiveTarget(
+    conversationKey: string,
+    settings: PluginSettings
+  ): Promise<{
+    botName: string
+    imTarget: ToTarget | null
+    teamsTarget: { teamId: string; channelId: string; parentId?: string } | null
+    sourceLabel?: string
+    replyHandle?: ReplyHandleBinding
+    publicConv?: BotConversationRef
+  }> {
+    if (conversationKey.startsWith(PRIVATE_REPLY_PREFIX)) {
+      const handle = this.replyHandles.get(conversationKey)
+      if (!handle) {
+        throw new Error(`Unknown private conversation_key: ${conversationKey}`)
+      }
+      const refusal = this.privatePairingRefusal(
+        handle.ownerAccount,
+        handle.pairingRevision,
+        settings
+      )
+      if (refusal) {
+        throw new BridgeForbiddenError(refusal)
+      }
+      return {
+        botName: handle.targetBot,
+        imTarget: { accounts: [handle.ownerAccount] },
+        teamsTarget: null,
+        sourceLabel: handle.sourceChatName || handle.sourceKind,
+        replyHandle: handle
+      }
+    }
+
+    const conv = this.conversations.get(conversationKey)
+    if (!conv) {
+      throw new Error(`Unknown conversation_key: ${conversationKey}`)
+    }
+
+    const currentScope = buildAppScope(settings.apiBaseUrl, settings.appId)
+    if (conv.appScope && conv.appScope !== currentScope) {
+      throw new BridgeForbiddenError('forbidden: conversation_key belongs to a different Tuitui app')
+    }
+
+    const dmRefusal = this.ownerDmGroupWriteRefusal(conv.kind, settings)
+    if (dmRefusal) {
+      throw new BridgeForbiddenError(dmRefusal)
+    }
+
+    if ((conv.kind === 'group' || conv.kind === 'channel') && settings.accessMode !== 'open') {
+      const allowlisted = this.accessControl
+        ? this.accessControl.isGroupOrChannelAllowlisted(
+            conv.kind,
+            conv.targetId,
+            conv.teamId,
+            settings
+          )
+        : true
+      const binding = await this.configStore.findBindingByTarget(
+        conv.kind,
+        conv.targetId,
+        conv.teamId
+      )
+      if (!allowlisted && !binding) {
+        throw new BridgeForbiddenError(
+          'forbidden: target group or channel is no longer allowlisted or bound'
+        )
+      }
+    }
+
+    const imTarget = toImTarget(conv)
+    const teamsTarget =
+      conv.kind === 'channel' && conv.teamId
+        ? {
+            teamId: conv.teamId,
+            channelId: conv.targetId,
+            parentId: conv.parentPostId
+          }
+        : null
+
+    return {
+      botName: conv.botName,
+      imTarget,
+      teamsTarget,
+      publicConv: conv
+    }
+  }
 
   private async postWithRetry(
     url: string,
     payload: BotDispatchPayload,
-    dynamicSecrets: readonly string[]
+    dynamicSecrets: readonly string[],
+    canAttempt: () => boolean
   ): Promise<void> {
     const delays = this.retryDelaysMs.length > 0 ? this.retryDelaysMs : [0]
     let lastError: unknown
 
-    for (let attempt = 0; attempt < delays.length; attempt += 1) {
-      if (this.disposed) {
-        throw new Error('Bridge disposed during webhook dispatch')
+    for (let attempt = 0; attempt < delays.length; attempt++) {
+      if (!canAttempt()) {
+        throw new NonRetryableWebhookError('Request cancelled or revoked before delivery')
+      }
+      const delayMs = delays[attempt] ?? 0
+      if (delayMs > 0) {
+        await sleep(delayMs)
+        if (!canAttempt()) {
+          throw new NonRetryableWebhookError('Request cancelled or revoked during retry backoff')
+        }
       }
 
-      const delay = delays[attempt] ?? 0
-      if (delay > 0) {
-        await sleep(delay)
-      }
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), WEBHOOK_ATTEMPT_TIMEOUT_MS)
+      timer.unref?.()
 
       try {
-        const controller = new AbortController()
-        const timer = setTimeout(() => controller.abort(), WEBHOOK_ATTEMPT_TIMEOUT_MS)
-        timer.unref?.()
+        const res = await this.fetchImpl(url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: controller.signal
+        })
 
-        let response: Response
-        try {
-          response = await this.fetchImpl(url, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json'
-            },
-            body: JSON.stringify(payload),
-            signal: controller.signal
-          })
-        } finally {
-          clearTimeout(timer)
-        }
-
-        if (response.ok) {
+        if (res.ok) {
           return
         }
 
-        const bodySnippet = await response
-          .text()
-          .then((t) => truncateText(t.trim(), 200, 'head').text)
-          .catch(() => '')
-        const statusMessage = `Webhook responded with HTTP ${response.status}${bodySnippet ? `: ${bodySnippet}` : ''}`
-        if (!isRetryableHttpStatus(response.status)) {
-          throw new NonRetryableWebhookError(statusMessage)
-        }
-        const statusErr = new Error(statusMessage)
-        lastError = statusErr
+        const bodySnippet = await res.text().catch(() => '')
+        const cleanSnippet = sanitizeBridgeError(bodySnippet, [...dynamicSecrets, url]).slice(
+          0,
+          160
+        )
+        const errMsg = `Webhook returned HTTP ${res.status}${cleanSnippet ? `: ${cleanSnippet}` : ''}`
 
-        if (attempt === delays.length - 1) {
-          throw statusErr
+        if (!isRetryableHttpStatus(res.status)) {
+          throw new NonRetryableWebhookError(errMsg)
         }
+        lastError = new Error(errMsg)
       } catch (err) {
         if (err instanceof NonRetryableWebhookError) {
           throw err
         }
         lastError = err
-        if (attempt === delays.length - 1) {
-          throw err
-        }
-        const safeErr = sanitizeBridgeError(err, [...dynamicSecrets, url])
-        this.log(
-          `[bot-bridge] Webhook attempt ${attempt + 1}/${delays.length} failed, retrying: ${safeErr}`
-        )
+      } finally {
+        clearTimeout(timer)
       }
     }
 
-    throw lastError ?? new Error('Webhook dispatch failed')
+    throw lastError ?? new Error('Webhook dispatch failed after retries')
   }
 
   private async handleRequestTimeout(requestId: string, timeoutSec: number): Promise<void> {
     const pending = this.pendingRequests.get(requestId)
-    if (!pending || pending.completed || pending.timedOut) return
+    if (!pending || pending.completed || pending.timedOut || this.disposed) return
+
+    const settings = await this.configStore.getSettings().catch(() => null)
+    if (settings && this.scopedAccessRefusal(pending, settings)) {
+      this.markRevoked(pending)
+      return
+    }
 
     pending.timedOut = true
-    pending.timer = null
+    this.clearRequestTimer(pending)
+    this.emitPendingCount()
 
-    await this.clearPendingEmoji(pending)
-
-    const notice = `⏱ Orca Bot "${pending.botName}" 在 ${timeoutSec} 秒内未返回结果，已标记为超时。若后续返回结果，仍将作为新消息发送。`
-    await this.sendTextToRef(pending, notice).catch((err) => {
+    const originTag = pending.ownerDm ? ` · 来自 ${pending.chatName}` : ''
+    const notice = `⏱ [${pending.botName}${originTag}] 处理超过 ${timeoutSec} 秒，已先标记超时；如稍后完成会自动以新消息补发结果。`
+    try {
+      await this.deliverTextForRequest(pending, notice)
+      if (!pending.ownerDm) {
+        await this.clearPendingEmoji(pending)
+      }
+    } catch (err) {
       const safeErr = sanitizeBridgeError(err, this.configStore.getCachedDynamicSecrets())
-      this.log(`[bot-bridge] Failed to send timeout notice for ${requestId}: ${safeErr}`)
-    })
+      this.log(`[bot-bridge] Failed sending timeout notice for ${requestId}: ${safeErr}`)
+    }
 
     await this.configStore
       .appendAuditLog({
@@ -915,40 +1682,43 @@ export class OrcaBotBridge {
       .catch(() => {})
   }
 
-  private async sendTextToRef(
-    ref: Pick<BotConversationRef, 'kind' | 'targetId' | 'teamId' | 'parentPostId'>,
-    text: string
-  ): Promise<void> {
-    const client = this.tuituiManager.getClient()
-    if (!client) {
-      throw new Error('Tuitui client is not connected')
-    }
-    const secrets = await this.configStore.getAllDynamicSecrets()
-    const safeText = redactSecrets(text, secrets)
-
-    const imTarget = toImTarget(ref)
-    if (imTarget) {
-      await client.im.sendText({ to: imTarget, text: safeText })
+  private async deliverTextForRequest(pending: PendingBotRequest, text: string): Promise<void> {
+    if (pending.ownerDm) {
+      await this.tuituiManager.sendMarkdownOrAttachment({ accounts: [pending.ownerDm.account] }, text)
       return
     }
-    if (ref.kind === 'channel' && ref.teamId) {
-      await client.teams.sendPost({
-        teamId: ref.teamId,
-        channelId: ref.targetId,
-        parentId: ref.parentPostId,
-        text: safeText
+    const imTarget = toImTarget(pending)
+    if (imTarget) {
+      await this.tuituiManager.sendMarkdownOrAttachment(imTarget, text)
+      return
+    }
+    if (pending.kind === 'channel' && pending.teamId) {
+      await this.tuituiManager.sendMarkdownOrAttachment(null, text, {
+        teamsTarget: {
+          teamId: pending.teamId,
+          channelId: pending.targetId,
+          parentId: pending.parentPostId
+        }
       })
       return
     }
-    throw new Error(`Unsupported target kind: ${ref.kind}`)
+    throw new Error(`Unsupported delivery target (${pending.kind})`)
   }
 
-  private async sendMarkdownToRef(
-    ref: Pick<BotConversationRef, 'kind' | 'targetId' | 'teamId' | 'parentPostId'>,
+  private async deliverMarkdownForRequest(
+    pending: PendingBotRequest,
     text: string,
     opts?: { filename?: string; referenceMessageId?: string }
   ): Promise<void> {
-    const imTarget = toImTarget(ref)
+    if (pending.ownerDm) {
+      await this.tuituiManager.sendMarkdownOrAttachment(
+        { accounts: [pending.ownerDm.account] },
+        text,
+        { filename: opts?.filename }
+      )
+      return
+    }
+    const imTarget = toImTarget(pending)
     if (imTarget) {
       await this.tuituiManager.sendMarkdownOrAttachment(imTarget, text, {
         filename: opts?.filename,
@@ -956,22 +1726,63 @@ export class OrcaBotBridge {
       })
       return
     }
-    if (ref.kind === 'channel' && ref.teamId) {
+    if (pending.kind === 'channel' && pending.teamId) {
       await this.tuituiManager.sendMarkdownOrAttachment(null, text, {
         filename: opts?.filename,
         teamsTarget: {
-          teamId: ref.teamId,
-          channelId: ref.targetId,
-          parentId: ref.parentPostId
+          teamId: pending.teamId,
+          channelId: pending.targetId,
+          parentId: pending.parentPostId
         }
       })
       return
     }
-    throw new Error(`Unsupported target kind: ${ref.kind}`)
+    throw new Error(`Unsupported delivery target (${pending.kind})`)
+  }
+
+  private async reportAgentEventSafe(
+    pending: PendingBotRequest,
+    event: 'message_received' | 'llm_output' | 'agent_end',
+    extra: { text?: string }
+  ): Promise<void> {
+    const client = this.tuituiManager.getClient()
+    if (!client?.agent) return
+    try {
+      const target =
+        pending.kind === 'direct'
+          ? ({ type: 'direct', account: pending.targetId } as const)
+          : pending.kind === 'group'
+            ? ({ type: 'group', groupId: pending.targetId } as const)
+            : ({
+                type: 'channel',
+                channelId: pending.targetId,
+                postId: pending.sourceMessageId || pending.requestId,
+                ...(pending.parentPostId ? { parentPostId: pending.parentPostId } : {})
+              } as const)
+
+      const ctx = client.agent.buildContext({
+        target,
+        messageId: pending.sourceMessageId || pending.requestId
+      })
+      ctx.runId = pending.requestId
+
+      if (event === 'message_received') {
+        client.agent.report.message_received(ctx)
+      } else if (event === 'llm_output') {
+        client.agent.report.llm_output(ctx, {
+          assistantTexts: extra.text ? [extra.text] : [],
+          thinking: '',
+          usage: {}
+        })
+      } else {
+        client.agent.report.agent_end(ctx)
+      }
+    } catch {
+      // Non-fatal: /openclaw/report is best-effort telemetry
+    }
   }
 
   private async flipEmojiDone(pending: PendingBotRequest): Promise<void> {
-    if (!pending.sourceMessageId) return
     const imTarget = toImTarget(pending)
     if (imTarget) {
       await this.tuituiManager.markImMessageDone(imTarget, pending.sourceMessageId)
@@ -987,7 +1798,6 @@ export class OrcaBotBridge {
   }
 
   private async clearPendingEmoji(pending: PendingBotRequest): Promise<void> {
-    if (!pending.sourceMessageId) return
     const imTarget = toImTarget(pending)
     if (imTarget) {
       await this.tuituiManager.clearImPendingEmoji(imTarget, pending.sourceMessageId)
@@ -1009,41 +1819,52 @@ export class OrcaBotBridge {
     }
   }
 
-  private registerConversation(ref: BotConversationRef): void {
+  private emitPendingCount(): void {
+    this.onPendingCountChange?.(this.getPendingCount())
+  }
+
+  private async registerConversation(ref: BotConversationRef): Promise<void> {
     this.conversations.set(ref.conversationKey, ref)
     if (this.conversations.size > MAX_STORED_CONVERSATIONS) {
-      const oldest = Array.from(this.conversations.values())
-        .sort((a, b) => a.updatedAt - b.updatedAt)
-        .slice(0, this.conversations.size - MAX_STORED_CONVERSATIONS)
-      for (const item of oldest) {
-        this.conversations.delete(item.conversationKey)
-      }
+      const oldestKey = this.conversations.keys().next().value
+      if (oldestKey) this.conversations.delete(oldestKey)
     }
+    await this.configStore
+      .savePersistedConversations(Array.from(this.conversations.values()))
+      .catch(() => {})
+  }
+
+  private async registerReplyHandle(handle: ReplyHandleBinding): Promise<void> {
+    this.replyHandles.set(handle.conversationKey, handle)
+    if (this.replyHandles.size > MAX_STORED_REPLY_HANDLES) {
+      const oldestKey = this.replyHandles.keys().next().value
+      if (oldestKey) this.replyHandles.delete(oldestKey)
+    }
+    await this.configStore
+      .saveReplyHandles(Array.from(this.replyHandles.values()))
+      .catch(() => {})
   }
 
   private prunePendingQuestions(): void {
-    if (this.pendingQuestions.size <= MAX_STORED_QUESTIONS) return
-    const oldest = Array.from(this.pendingQuestions.values())
-      .sort((a, b) => a.createdAt - b.createdAt)
-      .slice(0, this.pendingQuestions.size - MAX_STORED_QUESTIONS)
-    for (const q of oldest) {
-      this.pendingQuestions.delete(q.questionId)
+    while (this.pendingQuestions.size > MAX_STORED_QUESTIONS) {
+      const oldestKey = this.pendingQuestions.keys().next().value
+      if (!oldestKey) break
+      this.pendingQuestions.delete(oldestKey)
     }
   }
 
-  private pruneTimedOutRequests(): void {
-    const timedOut: PendingBotRequest[] = []
+  private pruneFinishedRequests(): void {
+    const finished: PendingBotRequest[] = []
     for (const req of this.pendingRequests.values()) {
-      if (req.timedOut && !req.completed) {
-        timedOut.push(req)
+      if (req.timedOut || req.memberRevoked || req.unlistedRevoked) {
+        finished.push(req)
       }
     }
-    if (timedOut.length <= MAX_TIMED_OUT_REQUESTS) return
-    timedOut.sort((a, b) => a.createdAt - b.createdAt)
-    const excess = timedOut.slice(0, timedOut.length - MAX_TIMED_OUT_REQUESTS)
-    for (const req of excess) {
-      this.clearRequestTimer(req)
-      this.pendingRequests.delete(req.requestId)
+    if (finished.length <= MAX_FINISHED_REQUESTS) return
+    finished.sort((a, b) => a.createdAt - b.createdAt)
+    const toRemove = finished.length - MAX_FINISHED_REQUESTS
+    for (let i = 0; i < toRemove; i++) {
+      this.pendingRequests.delete(finished[i].requestId)
     }
   }
 }

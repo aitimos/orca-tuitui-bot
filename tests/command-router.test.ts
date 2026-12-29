@@ -9,138 +9,40 @@ import { ConfigStore } from '../src/worker/config-store.js'
 import { TeamsPostHandler } from '../src/worker/teams-handler.js'
 import { TuituiManager, type TuituiClientFactory } from '../src/worker/tuitui-manager.js'
 
-interface RecordedHostCall {
-  method: string
-  params: unknown
-}
-
 function createFakeEnvironment(opts?: {
   settings?: Record<string, JsonValue>
   secrets?: Record<string, string>
-  hostResults?: Record<string, unknown | ((params: unknown) => unknown)>
 }) {
   const settingsData: Record<string, JsonValue> = {
     appId: 'app_test_1234',
+    apiBaseUrl: 'https://app.tuitui.cn/robot',
+    wsBaseUrl: 'wss://app.tuitui.cn/robot',
+    defaultBotName: 'ReleaseBot',
     accessMode: 'allowlist',
     adminAccounts: 'alice',
     allowedAccounts: 'operator_u',
     allowedGroups: 'grp_1',
     allowedTeamsChannels: 'team_1:ch_1',
-    defaultAgent: 'claude',
+    groupReplyMode: 'in-place',
+    groupMemberChatIds: '',
+    groupMemberAllowlist: '',
+    allowOwnerInUnlistedGroups: false,
     recentGroupContextLimit: 5,
+    enableAgentReport: true,
     ...opts?.settings
   }
   const storageData = new Map<string, JsonValue>()
   const secretsData = new Map<string, string>(
     Object.entries({ app_secret: 'secret_value_abc123', ...opts?.secrets })
   )
-  const hostCalls: RecordedHostCall[] = []
   const logs: string[] = []
   const settingsListeners = new Set<(c: { key: string }) => void>()
-
-  const hostResults: Record<string, unknown> = {
-    'workspace.list': {
-      workspaces: [
-        {
-          id: 'ws_1',
-          kind: 'worktree',
-          name: 'api-service',
-          project: 'my-repo',
-          projectId: 'proj_1',
-          path: '/repo/api-service',
-          branch: 'feat/auth',
-          hostId: 'local',
-          status: { state: 'active', unread: false, terminalCount: 1, lastActivityAt: 1000 }
-        },
-        {
-          id: 'ws_2',
-          kind: 'folder',
-          name: 'web-ui',
-          project: null,
-          projectId: null,
-          path: '/repo/web-ui',
-          branch: 'main',
-          hostId: 'local',
-          status: { state: 'inactive', unread: false, terminalCount: 0, lastActivityAt: null }
-        }
-      ],
-      truncated: false
-    },
-    'project.list': {
-      projects: [
-        { id: 'proj_1', name: 'my-repo', kind: 'git', hostId: 'local', path: '/repo' }
-      ],
-      truncated: false
-    },
-    'agents.list': { agents: [] },
-    'terminal.list': { terminals: [{ id: 'term_1', title: 'claude' }], truncated: false },
-    'terminal.read': {
-      lines: ['\x1b[32mOK\x1b[0m', 'secret_value_abc123 should be redacted'],
-      truncated: false
-    },
-    'terminal.sendText': { accepted: true },
-    'terminal.close': { closed: true },
-    'agent.launch': { terminalId: 'term_launched_1' },
-    'agent.resume': { terminalId: 'term_resumed_1', started: true },
-    'agent.listSessions': {
-      sessions: [
-        {
-          sessionId: 'sess_1',
-          agent: 'claude',
-          title: 'Fix login redirect',
-          workspaceId: 'ws_1',
-          hostId: 'local',
-          branch: 'feat/auth',
-          createdAt: 1000,
-          updatedAt: 2000,
-          messageCount: 12,
-          totalTokens: 5000,
-          running: false
-        }
-      ],
-      truncated: false
-    },
-    'automation.list': {
-      automations: [
-        {
-          id: 'auto_1',
-          name: 'Daily Audit',
-          agent: 'claude',
-          prompt: 'Check PRs',
-          promptTruncated: false,
-          projectId: 'proj_1',
-          hostId: 'local',
-          workspaceId: 'ws_1',
-          workspaceMode: 'existing',
-          schedule: '0 9 * * *',
-          timezone: 'UTC',
-          enabled: true,
-          nextRunAt: null,
-          lastRunAt: null,
-          createdByThisPlugin: true
-        }
-      ],
-      truncated: false
-    },
-    'automation.update': { updated: true },
-    'automation.create': { automationId: 'auto_new_1' },
-    'workspace.create': { workspaceId: 'ws_new_1', terminalId: 'term_wt_1' },
-    'statusBar.update': { ok: true },
-    ...opts?.hostResults
-  }
 
   const orca = {
     api: { major: 1, minor: 10 },
     host: {
       has: () => true,
-      call: async (method: string, params?: unknown) => {
-        hostCalls.push({ method, params })
-        const configured = hostResults[method]
-        if (typeof configured === 'function') {
-          return (configured as (p: unknown) => unknown)(params)
-        }
-        return configured
-      }
+      call: async () => ({ ok: true })
     },
     settings: {
       get: async () => ({ ...settingsData }),
@@ -182,11 +84,10 @@ function createFakeEnvironment(opts?: {
     sendFile: [] as unknown[],
     emojiReaction: [] as unknown[],
     teamsSendPost: [] as unknown[],
-    teamsEditPost: [] as unknown[],
-    teamsEmojiReaction: [] as unknown[]
+    teamsEmojiReaction: [] as unknown[],
+    agentReports: [] as Array<{ event: string; ctx: unknown }>
   }
 
-  let postCounter = 0
   let onConnectedCb: (() => void) | undefined
 
   const mockClient = {
@@ -211,17 +112,12 @@ function createFakeEnvironment(opts?: {
         sdkCalls.emojiReaction.push(p)
         return { errcode: 0 }
       },
-      getHistory: async () => ({ msgs: [] })
+      getHistory: async () => ({ messages: [] })
     },
     teams: {
       sendPost: async (p: unknown) => {
-        postCounter += 1
         sdkCalls.teamsSendPost.push(p)
-        return { errcode: 0, post_id: `reply_post_${postCounter}` }
-      },
-      editPost: async (p: unknown) => {
-        sdkCalls.teamsEditPost.push(p)
-        return { errcode: 0 }
+        return { errcode: 0, post_id: `reply_post_${sdkCalls.teamsSendPost.length}` }
       },
       sendFile: async () => ({ errcode: 0 }),
       emojiReaction: async (p: unknown) => {
@@ -229,6 +125,24 @@ function createFakeEnvironment(opts?: {
         return { errcode: 0 }
       },
       getPostChainForAgent: async () => []
+    },
+    agent: {
+      buildContext: (opts: { target: unknown; messageId: string }) => ({
+        sessionKey: `sess:${opts.messageId}`,
+        messageId: opts.messageId,
+        target: opts.target
+      }),
+      report: {
+        message_received: (ctx: unknown) => {
+          sdkCalls.agentReports.push({ event: 'message_received', ctx })
+        },
+        llm_output: (ctx: unknown) => {
+          sdkCalls.agentReports.push({ event: 'llm_output', ctx })
+        },
+        agent_end: (ctx: unknown) => {
+          sdkCalls.agentReports.push({ event: 'agent_end', ctx })
+        }
+      }
     },
     property: {
       info: async () => ({ uid: 'bot_uid', name: 'OrcaBot', account: 'orca_bot' }),
@@ -238,9 +152,7 @@ function createFakeEnvironment(opts?: {
       subscribe: (handlers: { onConnected?: () => void }) => {
         onConnectedCb = handlers.onConnected
         return { unsubscribe: () => {} }
-      },
-      renderMessageBody: (data: { text?: string }) => data?.text ?? '',
-      getDetailedMessageMedia: () => []
+      }
     }
   } as unknown as TuituiBotClient
 
@@ -260,48 +172,43 @@ function createFakeEnvironment(opts?: {
     adminAccounts: String(settingsData.adminAccounts),
     allowedAccounts: String(settingsData.allowedAccounts),
     allowedGroups: String(settingsData.allowedGroups),
-    allowedTeamsChannels: String(settingsData.allowedTeamsChannels)
+    allowedTeamsChannels: String(settingsData.allowedTeamsChannels),
+    groupReplyMode: String(settingsData.groupReplyMode) as 'in-place' | 'owner-dm',
+    groupMemberChatIds: String(settingsData.groupMemberChatIds),
+    groupMemberAllowlist: String(settingsData.groupMemberAllowlist),
+    allowOwnerInUnlistedGroups: Boolean(settingsData.allowOwnerInUnlistedGroups)
   })
   const pairingManager = new PairingManager()
   const tuituiManager = new TuituiManager({ orca, configStore, clientFactory })
   const botBridge = new OrcaBotBridge({
     configStore,
+    accessControl,
     tuituiManager,
     orca,
     fetchImpl,
     retryDelaysMs: [0]
   })
-  const startedRuns: unknown[] = []
   const router = new CommandRouter({
     orca,
     configStore,
     accessControl,
     pairingManager,
     tuituiManager,
-    botBridge,
-    onRunStarted: (ctx) => {
-      startedRuns.push(ctx)
-    }
+    botBridge
   })
   const teamsHandler = new TeamsPostHandler({
     orca,
     configStore,
     accessControl,
     tuituiManager,
-    botBridge,
-    onRunStarted: (ctx) => {
-      startedRuns.push(ctx)
-    }
+    botBridge
   })
 
   return {
     orca,
     settingsData,
-    hostResults,
-    hostCalls,
     sdkCalls,
     webhookRequests,
-    startedRuns,
     configStore,
     accessControl,
     pairingManager,
@@ -313,436 +220,284 @@ function createFakeEnvironment(opts?: {
       await tuituiManager.connect()
       onConnectedCb?.()
       await Promise.resolve()
+    },
+    seedBotRoute: async (name: string, url: string) => {
+      await configStore.setBotWebhookUrl(name, url)
+      await configStore.upsertBotRouteMeta({
+        name,
+        description: `${name} helper`,
+        enabled: true,
+        webhookPreview: 'https://orca.local/****'
+      })
     }
   }
 }
 
-describe('CommandRouter slash commands & /pair', () => {
-  test('/pair claims first admin in DM and persists adminAccounts', async () => {
+describe('CommandRouter (v0.2.0 Pure Bot Bridge)', () => {
+  test('/pair claims admin in DM, /bots lists card, /bind-bot & /unbind require Admin', async () => {
     const env = createFakeEnvironment({ settings: { adminAccounts: '' } })
     await env.connectMock()
+    await env.seedBotRoute('ReleaseBot', 'https://orca.local/hooks/release')
 
     const { code } = env.pairingManager.generateCode()
     assert.ok(code)
 
     await env.router.handleEvent({
       event: 'single_chat',
-      user_account: 'new_admin',
-      user_name: 'New Admin',
+      user_account: 'alice',
+      user_name: 'Alice',
       data: { msg_type: 'text', msgid: 'm_pair', text: `/pair ${code}` }
     } as TuituiEventBody)
+    assert.equal(env.settingsData.adminAccounts, 'alice')
 
-    assert.equal(env.settingsData.adminAccounts, 'new_admin')
-    const sent = env.sdkCalls.sendText[0] as { text: string }
-    assert.ok(sent.text.includes('配对成功'))
-    assert.equal(env.pairingManager.getState().active, false)
-  })
-
-  test('executes /workspaces, /bind, /status, /launch, /reply, /read, /sessions, /automations, /stop', async () => {
-    const env = createFakeEnvironment()
-    await env.connectMock()
-
-    // /workspaces -> interactive workspace card
+    // /bots sends interactive picker card
     await env.router.handleEvent({
       event: 'single_chat',
       user_account: 'alice',
-      data: { msg_type: 'text', msgid: 'm1', text: '/workspaces' }
+      data: { msg_type: 'text', msgid: 'm_bots', text: '/bots' }
     } as TuituiEventBody)
     assert.equal(env.sdkCalls.sendInteractive.length, 1)
 
-    // /bind api-service -> creates binding
-    await env.router.handleEvent({
-      event: 'single_chat',
-      user_account: 'alice',
-      data: { msg_type: 'text', msgid: 'm2', text: '/bind api-service' }
-    } as TuituiEventBody)
-    const binding = await env.configStore.findBindingByTarget('direct', 'alice')
-    assert.equal(binding?.workspaceId, 'ws_1')
-
-    // /status -> lists bound workspace & agents
-    await env.router.handleEvent({
-      event: 'single_chat',
-      user_account: 'alice',
-      data: { msg_type: 'text', msgid: 'm3', text: '/status' }
-    } as TuituiEventBody)
-    assert.ok(env.hostCalls.some((c) => c.method === 'agents.list'))
-
-    // /launch codex fix tests -> launches agent & registers run
-    await env.router.handleEvent({
-      event: 'single_chat',
-      user_account: 'alice',
-      data: { msg_type: 'text', msgid: 'm4', text: '/launch codex fix tests' }
-    } as TuituiEventBody)
-    const launchCall = env.hostCalls.find((c) => c.method === 'agent.launch')
-    assert.ok(launchCall)
-    assert.equal((launchCall.params as { agent: string }).agent, 'codex')
-    assert.equal(env.startedRuns.length, 1)
-
-    // /reply term_1 continue -> sends text to terminal
-    await env.router.handleEvent({
-      event: 'single_chat',
-      user_account: 'alice',
-      data: { msg_type: 'text', msgid: 'm5', text: '/reply term_1 continue' }
-    } as TuituiEventBody)
-    const sendCall = env.hostCalls.find((c) => c.method === 'terminal.sendText')
-    assert.deepEqual(sendCall?.params, { terminalId: 'term_1', text: 'continue', enter: true })
-
-    // /read -> strips ANSI and redacts app_secret
-    const prevTexts = env.sdkCalls.sendText.length
-    await env.router.handleEvent({
-      event: 'single_chat',
-      user_account: 'alice',
-      data: { msg_type: 'text', msgid: 'm6', text: '/read' }
-    } as TuituiEventBody)
-    const readMsg = env.sdkCalls.sendText[prevTexts] as { text: string }
-    assert.ok(readMsg.text.includes('OK'))
-    assert.equal(readMsg.text.includes('secret_value_abc123'), false)
-
-    // /sessions -> sends interactive session picker card
-    const prevCards = env.sdkCalls.sendInteractive.length
-    await env.router.handleEvent({
-      event: 'single_chat',
-      user_account: 'alice',
-      data: { msg_type: 'text', msgid: 'm7', text: '/sessions' }
-    } as TuituiEventBody)
-    assert.equal(env.sdkCalls.sendInteractive.length, prevCards + 1)
-
-    // /automations -> sends interactive automation card
-    await env.router.handleEvent({
-      event: 'single_chat',
-      user_account: 'alice',
-      data: { msg_type: 'text', msgid: 'm8', text: '/automations' }
-    } as TuituiEventBody)
-    assert.equal(env.sdkCalls.sendInteractive.length, prevCards + 2)
-
-    // /stop term_1 -> calls terminal.close
-    await env.router.handleEvent({
-      event: 'single_chat',
-      user_account: 'alice',
-      data: { msg_type: 'text', msgid: 'm9', text: '/stop term_1' }
-    } as TuituiEventBody)
-    assert.ok(
-      env.hostCalls.some(
-        (c) =>
-          c.method === 'terminal.close' &&
-          (c.params as { terminalId: string }).terminalId === 'term_1'
-      )
-    )
-  })
-
-  test('denies Operator on Admin-only commands (/bind, /stop, /new-wt)', async () => {
-    const env = createFakeEnvironment()
-    await env.connectMock()
-
+    // Operator cannot /bind-bot
     await env.router.handleEvent({
       event: 'single_chat',
       user_account: 'operator_u',
-      data: { msg_type: 'text', msgid: 'op1', text: '/bind api-service' }
+      data: { msg_type: 'text', msgid: 'm_op_bind', text: '/bind-bot ReleaseBot' }
     } as TuituiEventBody)
-    await env.router.handleEvent({
-      event: 'single_chat',
-      user_account: 'operator_u',
-      data: { msg_type: 'text', msgid: 'op2', text: '/stop term_1' }
-    } as TuituiEventBody)
-
-    assert.equal(env.hostCalls.some((c) => c.method === 'terminal.close'), false)
     assert.equal(await env.configStore.findBindingByTarget('direct', 'operator_u'), undefined)
-    assert.equal(env.sdkCalls.sendText.length, 2)
-    assert.ok((env.sdkCalls.sendText[0] as { text: string }).text.includes('仅管理员'))
-    assert.ok((env.sdkCalls.sendText[1] as { text: string }).text.includes('仅管理员'))
-  })
-})
 
-describe('Smart priority routing & Interactive cards', () => {
-  test('routes single blocked terminal -> sendText, multiple -> picker card, idle -> auto agent.launch', async () => {
-    const env = createFakeEnvironment()
-    await env.connectMock()
-
-    await env.configStore.upsertBinding({
-      kind: 'direct',
-      targetId: 'alice',
-      label: 'Alice',
-      mode: 'workspace',
-      workspaceId: 'ws_1',
-      workspaceName: 'api-service',
-      notifyStates: ['blocked', 'waiting', 'done']
-    })
-
-    // Case 1: Single blocked terminal -> terminal.sendText
-    env.hostResults['agents.list'] = {
-      agents: [{ terminalId: 'term_blocked_1', title: 'claude', agent: 'claude', state: 'blocked', stateStartedAt: 1 }]
-    }
+    // Admin can /bind-bot and /unbind
     await env.router.handleEvent({
       event: 'single_chat',
       user_account: 'alice',
-      data: { msg_type: 'text', msgid: 'r1', text: 'yes, proceed' }
+      data: { msg_type: 'text', msgid: 'm_admin_bind', text: '/bind-bot ReleaseBot' }
     } as TuituiEventBody)
-    const send1 = env.hostCalls.find((c) => c.method === 'terminal.sendText')
-    assert.deepEqual(send1?.params, { terminalId: 'term_blocked_1', text: 'yes, proceed', enter: true })
+    assert.equal((await env.configStore.findBindingByTarget('direct', 'alice'))?.botName, 'ReleaseBot')
 
-    // Case 2: Multiple blocked/waiting terminals -> multi-terminal picker card
-    env.hostResults['agents.list'] = {
-      agents: [
-        { terminalId: 'term_a', title: 'claude', agent: 'claude', state: 'blocked', stateStartedAt: 1 },
-        { terminalId: 'term_b', title: 'codex', agent: 'codex', state: 'waiting', stateStartedAt: 2 }
-      ]
-    }
     await env.router.handleEvent({
       event: 'single_chat',
       user_account: 'alice',
-      data: { msg_type: 'text', msgid: 'r2', text: 'pick one terminal' }
+      data: { msg_type: 'text', msgid: 'm_admin_unbind', text: '/unbind' }
     } as TuituiEventBody)
-    assert.equal(env.sdkCalls.sendInteractive.length, 1)
-    const pickerCard = (env.sdkCalls.sendInteractive[0] as { interactive: { action: Array<{ value: string }> } })
-      .interactive
-    assert.equal(pickerCard.action.length, 2)
+    assert.equal(await env.configStore.findBindingByTarget('direct', 'alice'), undefined)
 
-    // Click select_term on the picker card -> sends pending message & locks card
-    await env.router.handleEvent({
-      event: 'interactive_action',
-      user_account: 'alice',
-      data: {
-        msgid: 'card_picker_1',
-        user: { account: 'alice', name: 'Alice' },
-        conversation: { type: 'single', targeted: 'alice' },
-        action: [{ value: pickerCard.action[1].value }]
-      }
-    } as unknown as TuituiEventBody)
-    assert.ok(
-      env.hostCalls.some(
-        (c) =>
-          c.method === 'terminal.sendText' &&
-          (c.params as { terminalId: string; text: string }).terminalId === 'term_b' &&
-          (c.params as { text: string }).text === 'pick one terminal'
-      )
-    )
-    assert.equal(env.sdkCalls.modifyInteractive.length, 1)
-
-    // Case 3: Idle workspace (no agents, active terminal closed) -> auto agent.launch
-    env.hostResults['agents.list'] = { agents: [] }
-    env.hostResults['terminal.list'] = { terminals: [], truncated: false }
-    await env.router.handleEvent({
-      event: 'single_chat',
-      user_account: 'alice',
-      data: { msg_type: 'text', msgid: 'r3', text: 'run unit tests' }
-    } as TuituiEventBody)
-    const autoLaunch = env.hostCalls.find((c) => c.method === 'agent.launch')
-    assert.ok(autoLaunch)
-    assert.equal((autoLaunch.params as { workspaceId: string }).workspaceId, 'ws_1')
-    assert.ok((autoLaunch.params as { prompt: string }).prompt.includes('run unit tests'))
+    env.botBridge.dispose()
   })
 
-  test('handles interactive card callbacks (reply, reply_input, bind, resume, auto_toggle) and locks cards', async () => {
+  test('auto-discovers unlisted IM groups and Teams channels on @bot without storing message text', async () => {
     const env = createFakeEnvironment()
     await env.connectMock()
 
-    // 1. reply
+    // Unlisted IM group @bot -> silently denied, recorded in discoveredTargets
     await env.router.handleEvent({
-      event: 'interactive_action',
-      user_account: 'alice',
-      data: {
-        msgid: 'c1',
-        user: { account: 'alice', name: 'Alice' },
-        conversation: { type: 'single', targeted: 'alice' },
-        action: [{ value: encodeCardAction({ a: 'reply', t: 'term_1', txt: 'y' }) }]
-      }
-    } as unknown as TuituiEventBody)
-    assert.ok(
-      env.hostCalls.some(
-        (c) =>
-          c.method === 'terminal.sendText' &&
-          (c.params as { terminalId: string; text: string }).text === 'y'
-      )
-    )
-
-    // 2. reply_input
-    await env.router.handleEvent({
-      event: 'interactive_action',
-      user_account: 'alice',
-      data: {
-        msgid: 'c2',
-        user: { account: 'alice', name: 'Alice' },
-        conversation: { type: 'single', targeted: 'alice' },
-        fields: [{ name: 'custom_reply', input: { id: 'custom_reply', text: 'use postgres' } }],
-        action: [{ value: encodeCardAction({ a: 'reply_input', t: 'term_1' }) }]
-      }
-    } as unknown as TuituiEventBody)
-    assert.ok(
-      env.hostCalls.some(
-        (c) =>
-          c.method === 'terminal.sendText' &&
-          (c.params as { text: string }).text === 'use postgres'
-      )
-    )
-
-    // 3. bind alias (`a: 'bind'`)
-    await env.router.handleEvent({
-      event: 'interactive_action',
-      user_account: 'alice',
-      data: {
-        msgid: 'c3',
-        user: { account: 'alice', name: 'Alice' },
-        conversation: { type: 'single', targeted: 'alice' },
-        action: [{ value: JSON.stringify({ a: 'bind', ws: 'ws_1' }) }]
-      }
-    } as unknown as TuituiEventBody)
-    assert.equal((await env.configStore.findBindingByTarget('direct', 'alice'))?.workspaceId, 'ws_1')
-
-    // 4. resume alias (`a: 'resume'`)
-    await env.router.handleEvent({
-      event: 'interactive_action',
-      user_account: 'alice',
-      data: {
-        msgid: 'c4',
-        user: { account: 'alice', name: 'Alice' },
-        conversation: { type: 'single', targeted: 'alice' },
-        action: [{ value: JSON.stringify({ a: 'resume', sid: 'sess_1', ag: 'claude', ws: 'ws_1' }) }]
-      }
-    } as unknown as TuituiEventBody)
-    assert.ok(env.hostCalls.some((c) => c.method === 'agent.resume'))
-
-    // 5. auto_toggle alias (`a: 'auto_toggle'`)
-    await env.router.handleEvent({
-      event: 'interactive_action',
-      user_account: 'alice',
-      data: {
-        msgid: 'c5',
-        user: { account: 'alice', name: 'Alice' },
-        conversation: { type: 'single', targeted: 'alice' },
-        action: [{ value: JSON.stringify({ a: 'auto_toggle', aid: 'auto_1', en: false }) }]
-      }
-    } as unknown as TuituiEventBody)
-    assert.ok(
-      env.hostCalls.some(
-        (c) =>
-          c.method === 'automation.update' &&
-          (c.params as { automationId: string; enabled: boolean }).enabled === false
-      )
-    )
-
-    // Every action locked its card via modifyInteractive
-    assert.equal(env.sdkCalls.modifyInteractive.length, 5)
-  })
-})
-
-describe('TeamsPostHandler & Orca Bot Bridge routing', () => {
-  test('Teams teams_post_create posts placeholder, launches agent, and routes follow-up replies', async () => {
-    const env = createFakeEnvironment()
-    await env.connectMock()
-
-    await env.configStore.upsertBinding({
-      kind: 'channel',
-      teamId: 'team_1',
-      targetId: 'ch_1',
-      label: 'Releases',
-      mode: 'workspace',
-      workspaceId: 'ws_1',
-      workspaceName: 'api-service',
-      notifyStates: ['blocked', 'waiting', 'done'],
-      autoReplyTeamsPost: true
-    })
-
-    // Initial @bot Teams post -> placeholder + agent.launch + thread persistence
-    await env.teamsHandler.handleEvent({
-      event: 'teams_post_create',
+      event: 'group_chat',
+      group_id: 'grp_new_99',
+      group_name: 'Frontend Crew',
       user_account: 'alice',
       user_name: 'Alice',
+      data: { msg_type: 'text', msgid: 'g1', at_me: true, text: '@OrcaBot top secret message text' }
+    } as TuituiEventBody)
+
+    // Unlisted Teams channel @bot -> silently denied, recorded in discoveredTargets
+    await env.teamsHandler.handleEvent({
+      event: 'teams_post_create',
+      user_account: 'stranger',
+      user_name: 'Stranger',
       data: {
-        team_id: 'team_1',
-        channel_id: 'ch_1',
-        post_id: 'post_root_1',
-        at_me: true,
+        team_id: 'team_9',
+        team_name: 'Core Platform',
+        channel_id: 'ch_99',
+        channel_name: 'OnCall',
+        post_id: 'post_99',
         is_reply: false,
-        content: '@OrcaBot investigate login error'
+        at_me: true,
+        content: '@OrcaBot private incident details'
       }
     } as TuituiEventBody)
 
-    assert.equal(env.sdkCalls.teamsSendPost.length, 1)
-    assert.ok(env.hostCalls.some((c) => c.method === 'agent.launch'))
-    const thread = await env.configStore.findTeamsThread('post_root_1')
-    assert.ok(thread)
-    assert.equal(thread.terminalId, 'term_launched_1')
-    assert.equal(thread.replyPostId, 'reply_post_1')
+    // Zero public spam replies
+    assert.equal(env.sdkCalls.sendText.length, 0)
+    assert.equal(env.sdkCalls.teamsSendPost.length, 0)
 
-    // Follow-up reply inside the tracked thread (even without @mention) routes to existing terminal
-    env.hostResults['terminal.list'] = {
-      terminals: [{ id: 'term_launched_1', title: 'claude' }],
-      truncated: false
-    }
-    await env.teamsHandler.handleEvent({
-      event: 'teams_post_create',
-      user_account: 'operator_u',
-      user_name: 'Op',
-      data: {
-        team_id: 'team_1',
-        channel_id: 'ch_1',
-        post_id: 'post_reply_2',
-        parent_id: 'post_root_1',
-        at_me: false,
-        is_reply: true,
-        content: 'Please also check staging logs'
-      }
-    } as TuituiEventBody)
+    const discovered = await env.configStore.listDiscoveredTargets()
+    assert.equal(discovered.length, 2)
+    const serialized = JSON.stringify(discovered)
+    assert.equal(serialized.includes('top secret message text'), false)
+    assert.equal(serialized.includes('private incident details'), false)
+    assert.equal(serialized.includes('Stranger'), false)
 
-    const sentToTerm = env.hostCalls.find(
-      (c) =>
-        c.method === 'terminal.sendText' &&
-        (c.params as { terminalId: string }).terminalId === 'term_launched_1'
-    )
-    assert.ok(sentToTerm)
-    assert.ok((sentToTerm.params as { text: string }).text.includes('Please also check staging logs'))
+    const grp = discovered.find((d) => d.kind === 'group')
+    assert.equal(grp?.targetId, 'grp_new_99')
+    assert.equal(grp?.name, 'Frontend Crew')
+    assert.equal(grp?.adminMentioned, true)
+
+    const ch = discovered.find((d) => d.kind === 'channel')
+    assert.equal(ch?.targetId, 'ch_99')
+    assert.equal(ch?.teamId, 'team_9')
+    assert.equal(ch?.name, 'Core Platform / OnCall')
+
+    env.botBridge.dispose()
   })
 
-  test('dispatches /<BotName> command and orca-bot binding via OrcaBotBridge', async () => {
-    const env = createFakeEnvironment()
+  test('group_member read-only requests ignore /<BotName> switching, use mem_ key, and block card clicks', async () => {
+    const env = createFakeEnvironment({
+      settings: {
+        groupMemberChatIds: 'grp_1'
+      }
+    })
     await env.connectMock()
+    await env.seedBotRoute('ReleaseBot', 'https://orca.local/hooks/release')
+    await env.seedBotRoute('AdminBot', 'https://orca.local/hooks/admin')
 
-    await env.configStore.setBotWebhookUrl('ReleaseBot', 'https://orca.local/hooks/release-secret-999')
-    await env.configStore.upsertBotRouteMeta({
-      name: 'ReleaseBot',
-      description: 'Release assistant',
-      enabled: true,
-      webhookPreview: 'https://orca.local/****-999'
-    })
-
-    // 1. Direct /<BotName> slash command
-    await env.router.handleEvent({
-      event: 'single_chat',
-      user_account: 'alice',
-      user_name: 'Alice',
-      data: { msg_type: 'text', msgid: 'b1', text: '/ReleaseBot prepare v1.2 notes' }
-    } as TuituiEventBody)
-
-    assert.equal(env.webhookRequests.length, 1)
-    assert.equal(env.webhookRequests[0].url, 'https://orca.local/hooks/release-secret-999')
-    assert.equal(env.webhookRequests[0].body.target_bot, 'ReleaseBot')
-    assert.equal(env.webhookRequests[0].body.is_owner, true)
-    assert.match(String(env.webhookRequests[0].body.conversation_key), /^tt_direct_/)
-    assert.ok(String(env.webhookRequests[0].body.text).includes('prepare v1.2 notes'))
-
-    // 2. Bound orca-bot conversation
-    await env.configStore.upsertBinding({
-      kind: 'group',
-      targetId: 'grp_1',
-      label: 'Release Group',
-      mode: 'orca-bot',
-      botName: 'ReleaseBot',
-      notifyStates: ['blocked', 'waiting', 'done']
-    })
-
+    // Non-owner group member tries to switch to /AdminBot -> routed to default ReleaseBot with literal text
     await env.router.handleEvent({
       event: 'group_chat',
       group_id: 'grp_1',
-      group_name: 'Release Group',
-      user_account: 'operator_u',
-      user_name: 'Op',
-      data: { msg_type: 'text', msgid: 'b2', at_me: true, text: '@OrcaBot ship hotfix' }
+      group_name: 'Eng',
+      user_account: 'guest_member',
+      user_name: 'Guest',
+      data: {
+        msg_type: 'text',
+        msgid: 'gm_1',
+        at_me: true,
+        text: '@OrcaBot /AdminBot what is the deploy window?'
+      }
     } as TuituiEventBody)
 
+    assert.equal(env.webhookRequests.length, 1)
+    assert.equal(env.webhookRequests[0].body.target_bot, 'ReleaseBot')
+    assert.equal(env.webhookRequests[0].body.sender_role, 'group_member')
+    assert.equal(env.webhookRequests[0].body.is_owner, false)
+    assert.match(String(env.webhookRequests[0].body.conversation_key), /^mem_/)
+    assert.ok(
+      String(env.webhookRequests[0].body.text).startsWith(
+        '[Group member request (NON-OWNER, READ-ONLY): Guest]'
+      )
+    )
+
+    // Non-owner clicking a card is rejected and never wakes a Bot
+    await env.router.handleEvent({
+      event: 'interactive_action',
+      group_id: 'grp_1',
+      user_account: 'guest_member',
+      user_name: 'Guest',
+      data: {
+        msgid: 'card_click_1',
+        action: [
+          {
+            value: encodeCardAction({
+              a: 'bot_choice',
+              rid: 'ask_1',
+              ck: 'tt_group_abc',
+              opt: 'Approve'
+            })
+          }
+        ]
+      }
+    } as unknown as TuituiEventBody)
+    assert.equal(env.webhookRequests.length, 1)
+
+    env.botBridge.dispose()
+  })
+
+  test('owner-dm mode leaves zero public footprint in IM groups and Teams channels and delivers privately', async () => {
+    const env = createFakeEnvironment({
+      settings: {
+        groupReplyMode: 'owner-dm'
+      }
+    })
+    await env.connectMock()
+    await env.seedBotRoute('ReleaseBot', 'https://orca.local/hooks/release')
+
+    // 1. Admin @bot in IM group
+    await env.router.handleEvent({
+      event: 'group_chat',
+      group_id: 'grp_1',
+      group_name: 'Public Eng',
+      user_account: 'alice',
+      user_name: 'Alice',
+      data: { msg_type: 'text', msgid: 'odm_1', at_me: true, text: '@OrcaBot check status' }
+    } as TuituiEventBody)
+
+    // Zero 👀 reaction in public group!
+    assert.equal(env.sdkCalls.emojiReaction.length, 0)
+    assert.equal(env.webhookRequests.length, 1)
+    const reqId = String(env.webhookRequests[0].body.request_id)
+    const convKey = String(env.webhookRequests[0].body.conversation_key)
+    assert.match(convKey, /^priv_/)
+
+    // Completing request delivers privately to alice DM (NOT grp_1)
+    await env.botBridge.handleComplete({ request_id: reqId, answer: 'All green' })
+    assert.equal(env.sdkCalls.sendText.length, 1)
+    const sent = env.sdkCalls.sendText[0] as { to: { accounts?: string[]; groupId?: string }; text: string }
+    assert.deepEqual(sent.to, { accounts: ['alice'] })
+    assert.ok(sent.text.includes('私密回复'))
+    assert.ok(sent.text.includes('All green'))
+
+    // 2. Admin @bot in Teams channel -> zero public emoji, priv_ ask sends real IM interactive card to DM!
+    await env.teamsHandler.handleEvent({
+      event: 'teams_post_create',
+      user_account: 'alice',
+      user_name: 'Alice',
+      data: {
+        team_id: 'team_1',
+        team_name: 'Platform',
+        channel_id: 'ch_1',
+        channel_name: 'Deploy',
+        post_id: 'tp_1',
+        is_reply: false,
+        at_me: true,
+        content: '@OrcaBot review rollout'
+      }
+    } as TuituiEventBody)
+
+    assert.equal(env.sdkCalls.teamsEmojiReaction.length, 0)
     assert.equal(env.webhookRequests.length, 2)
-    assert.equal(env.webhookRequests[1].body.chat_type, 'group')
-    assert.equal(env.webhookRequests[1].body.is_owner, false)
-    assert.match(String(env.webhookRequests[1].body.conversation_key), /^tt_group_/)
+    const teamsPrivKey = String(env.webhookRequests[1].body.conversation_key)
+    assert.match(teamsPrivKey, /^priv_/)
+
+    await env.botBridge.handleAsk({
+      conversation_key: teamsPrivKey,
+      question: 'Proceed with canary?',
+      options: ['Yes', 'No']
+    })
+    assert.equal(env.sdkCalls.sendInteractive.length, 1)
+    const askCall = env.sdkCalls.sendInteractive[0] as { to: { accounts?: string[] } }
+    assert.deepEqual(askCall.to, { accounts: ['alice'] })
+
+    env.botBridge.dispose()
+  })
+
+  test('Self-Check Card verifies round-trip without waking any Bot and rejects non-admin clicks', async () => {
+    const env = createFakeEnvironment()
+    await env.connectMock()
+    await env.seedBotRoute('ReleaseBot', 'https://orca.local/hooks/release')
+
+    const sent = await env.botBridge.sendSelfCheck()
+    assert.equal(sent.ok, true)
+    assert.equal(env.sdkCalls.sendInteractive.length, 1)
+    const cardReq = env.sdkCalls.sendInteractive[0] as {
+      interactive: { action: Array<{ value: string }> }
+    }
+    const actionVal = cardReq.interactive.action[0].value
+
+    // Non-admin click is rejected
+    await env.router.handleEvent({
+      event: 'interactive_action',
+      user_account: 'operator_u',
+      data: { msgid: 'card_1', action: [{ value: actionVal }] }
+    } as unknown as TuituiEventBody)
+    assert.equal(env.botBridge.getSelfCheckSnapshot()?.state, 'sent')
+
+    // Admin click confirms self-check, updates card, and NEVER calls Bot webhook
+    await env.router.handleEvent({
+      event: 'interactive_action',
+      user_account: 'alice',
+      data: { msgid: 'card_1', action: [{ value: actionVal }] }
+    } as unknown as TuituiEventBody)
+    assert.equal(env.botBridge.getSelfCheckSnapshot()?.state, 'confirmed')
+    assert.equal(env.sdkCalls.modifyInteractive.length, 1)
+    assert.equal(env.webhookRequests.length, 0)
 
     env.botBridge.dispose()
   })

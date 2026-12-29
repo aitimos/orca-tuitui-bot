@@ -1,90 +1,75 @@
-# Tuitui Bot for Orca (`tuitui-bot`)
+# Orca Tuitui Bot Bridge (`aitimos.tuitui-bot`)
 
-Bidirectional **Tuitui (推推)** integration plugin for **Orca** (`manifestVersion: 2`, `execution: "trusted-worker"`, `pluginApi: 1`). Built for single-bot / multi-chat team hosts on top of `@qihoo/tuitui-bot-sdk`.
+轻量级 **Qihoo 360 推推（Tuitui）↔ Orca Bot** 双向桥接插件 + 内置本地 Streamable HTTP MCP 服务。
 
-## Key Features
+- **零工作区/终端权限**：仅申请 **4 项最小权限**（`storage:own`、`secrets:own`、`settings:own`、`notifications:show`），不管理工作区、不操作本地终端。
+- **持久化 WebSocket 长连接**：无需公网域名或回调地址，内置断线自动重连与快捷指令同步。
+- **全面对齐 `orca-lark-bot` 最佳实践**：
+  - 面板接入向导（一键复制 `orca bot tools add` 与 12 字段 `webhook.call` 自动化命令）+ 每条路由验证状态（`✓ 已验证 / ○ 待验证`）+ 私聊自检卡（不唤醒 Bot）
+  - **群聊隐私模式 `groupReplyMode`**：支持原地回复（`in-place`）或私信回管理员（`owner-dm`，通过持久化 `priv_` 句柄零公开痕迹回复）
+  - **「发现的群 / Teams 频道」自动收集**：在群或频道里 `@机器人` 一次即可在面板一键加入白名单（绝不存消息正文与发言人）
+  - **群成员只读提问（`mem_`）与 Owner 非白名单群单次 `@`（`unl_`）**：严格只读边界与实时永久撤销
+- **推推平台原生能力**：IM 私聊/群聊、交互卡片、Teams 频道帖链（`getPostChainForAgent`）、群/团队/频道文件空间（`fileSpace`）、`/openclaw/report` 原生进度上报。
 
-- **Dual-Mode Routing Engine**
-  - **Workspace Direct Control (Default, 100% local):** Bind Tuitui direct chats, group chats, or Teams channels to Orca workspaces. Route `@bot` messages intelligently to blocked/waiting terminals first, fall back to the most recent active terminal, prompt with a selector card when multiple terminals are waiting, or launch your default CLI agent (`claude`, `codex`, `gemini`, etc.) automatically.
-  - **Orca Bot Webhook Bridge:** Route bound conversations or `/<BotName> <prompt>` invocations to Orca Native Bot `webhook.call` Automations and return progress, interactive decision cards, files, and final answers via local MCP Bridge tools without exposing Tuitui credentials to the Bot.
-- **Native Interactive UX**
-  - Automatic `👀` → `✅` reaction state machine on inbound messages and Teams posts.
-  - Interactive approval & custom-input cards when agents enter `blocked` / `waiting`, updated in place via `modifyInteractive`.
-  - Rich inbound extraction (quotes, merged forwards, media URLs) and automatic `.log` / `.md` file attachment when outbound replies exceed 3,000 characters.
-- **Teams Channel Post-as-Thread Sync**
-  - New `@bot` posts in a bound Teams channel launch an agent terminal tied to `postId`, post a placeholder reply, route follow-up comments to the same terminal, and edit the reply in place upon completion.
-- **Agent Step Reporting (`/openclaw/report`)**
-  - Non-blocking, redacted step reporting from `agent.prompt.before`, `agent.tool.before`, `agent.tool.after`, and `agent.status.changed` for Tuitui-triggered runs.
-- **Built-in Local Streamable HTTP MCP Server (`http://127.0.0.1:19471/mcp`)**
-  - Exposes general Tuitui tools (`tuitui_list_bindings`, `tuitui_send_message`, `tuitui_get_chat_history`, `tuitui_send_teams_post`, `tuitui_get_teams_post_chain`, `tuitui_filespace_list`, `tuitui_filespace_upload`) and Orca Bot Bridge tools (`tuitui_bridge_*`), strictly bound to `127.0.0.1` with `Host`/`Origin` validation.
-- **Team Governance & Observability**
-  - RBAC (`allowlist` default) with Admin / Operator roles and one-click 6-digit `/pair <code>` admin claiming.
-  - `[REFERENCE_CONTEXT]` prompt-injection boundary for untrusted quoted/group history, hourly rate-limited rejection in groups, and 6-round bot-loop circuit breaker.
-  - Sidebar console (`src/panel.tsx`) with Setup Checklist, encrypted Secrets management, binding/route editor, live audit logs, and one-click redacted Diagnostics JSON export.
+## 快速开始
 
----
-
-## Installation & Verification
-
-Install directly in Orca from GitHub:
+### 1. 安装插件
 
 ```sh
-orca plugin install aitimos/orca-tuitui-bot
+orca plugin install https://github.com/aitimos/orca-tuitui-bot --json
+# 核对 4 项最小权限后，按提示执行 --approve <fingerprint>
 ```
 
-Or build and load locally for development:
+### 2. 配置凭据与认主
+
+1. 在 Orca 右侧边栏打开 **Tuitui Bot** 面板 → **「凭据与安全」**，填写 `AppID` 与 `AppSecret`（加密写入 `secrets:own`）并点击顶部 **「连接」**。
+2. 点击 **「生成 6 位配对码」**，在推推私聊机器人发送 `/pair <6位配对码>` 完成管理员认主。
+3. 可选：点击 **「概览与向导」→「发送私聊自检卡」**，在推推中点击「我收到了」验证卡片回调往返。
+
+### 3. 挂载本地 MCP 工具并创建 Orca Bot 自动化
+
+打开面板 **「概览与向导」**，直接复制已预填好的两条命令执行：
+
+```sh
+# 1) 为 Orca Bot 挂载内置本地 Streamable HTTP MCP 工具（升级无感）
+orca bot tools add 'http://127.0.0.1:19471/mcp' --name tuitui-bridge --bot 'MyBot' --json
+
+# 2) 创建 webhook.call 自动化（严格对齐 12 个 pick= 路径）
+orca automations create \
+  --bot 'MyBot' \
+  --name 'Tuitui Bot Bridge' \
+  --runs-in new \
+  --results-to none \
+  --on 'webhook.call subject-from=body.request_id pick=body.request_id,body.conversation_key,body.chat_type,body.chat_name,body.text,body.target_bot,body.sender_name,body.sender_role,body.is_owner,body.source,body.action,body.option_labels' \
+  --prompt '...'
+```
+
+创建完成后，在 Orca 自动化卡片上点击 **Copy URL**，粘贴到面板 **「Bot 路由与绑定」** 中并勾选 **「设为默认 Bot」**。在推推私聊机器人发一句「测试」，收到回复后该路由状态会自动变为 **`✓ 已验证`**。
+
+## 推推常用命令
+
+| 命令 | 权限 | 说明 |
+| --- | --- | --- |
+| `/pair <6位码>` | 仅私聊 | 使用一次性配对码认领 Admin 权限 |
+| `/help` | 已授权 | 查看帮助、当前绑定与可用 Bot 路由 |
+| `/status` | 已授权 | 查看连接状态、默认 Bot、群聊回复模式与活跃请求 |
+| `/bots` | 已授权 | 发送交互卡片列出所有 Bot 路由并支持一键绑定 |
+| `/<BotName> <消息>` | Operator / Admin | 临时指定某个 Orca Bot 处理本条消息 |
+| `/bind-bot <BotName>` | Admin | 将当前私聊/群聊固定绑定到指定 Orca Bot |
+| `/unbind` | Admin | 解除当前会话的专属绑定 |
+
+## 内置本地 MCP 工具（13 个）
+
+默认监听 `http://127.0.0.1:19471/mcp`（仅 loopback，校验 `Host`/`Origin` 与白名单）：
+
+- **Orca Bot Bridge 工具（6 个）**：`tuitui_bridge_report_progress`、`tuitui_bridge_complete`、`tuitui_bridge_fail`、`tuitui_bridge_ask`、`tuitui_bridge_notify`、`tuitui_bridge_send_file`
+- **通用推推工具（7 个）**：`tuitui_list_bindings`、`tuitui_send_message`、`tuitui_get_chat_history`、`tuitui_send_teams_post`、`tuitui_get_teams_post_chain`、`tuitui_filespace_list`、`tuitui_filespace_upload`
+
+详细协议见 [docs/bot-bridge-protocol.md](docs/bot-bridge-protocol.md)。
+
+## 本地开发与验证
 
 ```sh
 npm install
-npm run types
-npm run build
 npm run verify
-orca plugin dev load .
 ```
-
----
-
-## Quick Setup
-
-1. Open the **Tuitui Bot** panel in Orca's right sidebar.
-2. In the **Credentials & Security** tab, enter your Tuitui `AppID` and `AppSecret` (stored encrypted in Orca's OS keyring via `secrets:own`) and save.
-3. Click **Generate Pair Code** to create a 6-digit code (valid for 10 minutes, single use), then DM your bot `/pair <code>` in Tuitui to register yourself as Admin.
-4. Click **Connect** (or enable **Auto Connect on Startup**). On every successful connection, the plugin automatically syncs Tuitui shortcut commands.
-5. In the **Bindings & Bot Routes** tab (or via `/bind` in Tuitui), map conversations to Orca Workspaces or Orca Bot webhook routes.
-
----
-
-## Tuitui Slash Commands
-
-| Command | Role | Description |
-| --- | --- | --- |
-| `/help` | Operator / Admin | Show available commands and current conversation binding. |
-| `/status` | Operator / Admin | Show bound workspace, active agents, and terminal states. |
-| `/projects` | Operator / Admin | List Orca projects available on the host. |
-| `/workspaces` | Operator / Admin | List Orca workspaces and send an interactive bind card. |
-| `/bind <workspace>` | Admin | Bind the current chat or channel to an Orca workspace. |
-| `/unbind` | Admin | Remove the current conversation binding. |
-| `/launch [agent] <prompt>` | Operator / Admin | Launch an agent in the bound workspace (Operators use default agent). |
-| `/new-wt <project> [name]` | Admin | Create a new Git worktree workspace. |
-| `/reply [terminalId] <text>` | Operator / Admin | Send text input to a waiting or active agent terminal. |
-| `/read [terminalId] [lines]` | Operator / Admin | Read recent cleaned output from a terminal. |
-| `/sessions` | Operator / Admin | List recent agent sessions with one-click resume cards. |
-| `/automations` | Admin | Inspect and toggle Orca scheduled automations. |
-| `/stop [terminalId]` | Admin | Close a plugin-managed or focused terminal. |
-| `/pair <code>` | Any (with valid code) | Claim Admin role via DM using the panel-generated 6-digit pairing code. |
-| `/<BotName> <prompt>` | Operator / Admin | Forward a prompt to a configured Orca Bot webhook route. |
-
----
-
-## Orca Bot Bridge & MCP
-
-- **Workspace CLI Agents** can automatically discover the `tuitui` MCP server declared in `orca-plugin.json` (`http://127.0.0.1:19471/mcp`). By default (`mcpAllowAnyTarget: false`), outbound MCP sends are restricted to bound conversations and allowlisted targets.
-- **Orca Native Bots** should follow [docs/bot-bridge-protocol.md](docs/bot-bridge-protocol.md) for webhook payloads, `[REFERENCE_CONTEXT]` handling, and `tuitui_bridge_*` completion tools.
-
----
-
-## Troubleshooting
-
-- **Status bar shows `Tuitui: Offline` or `Error`:** Open the **Logs & Diagnostics** tab and click **Export Diagnostics** to generate a redacted JSON bundle containing WebSocket state transitions, recent API errors, and setup checklist status (zero secrets or message bodies included).
-- **MCP calls rejected with `403`:** Ensure requests target `127.0.0.1:<mcpPort>` without a spoofed browser `Origin` header.
-- **Commands ignored in a group:** Check `accessMode`, `allowedGroups`, and whether the sender is listed in `adminAccounts` or `allowedAccounts` (or bound as an allowed group).

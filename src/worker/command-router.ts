@@ -1,4 +1,3 @@
-import crypto from 'node:crypto'
 import type {
   ToTarget,
   TuituiEventBody,
@@ -6,14 +5,7 @@ import type {
   TuituiMessageData
 } from '@qihoo/tuitui-bot-sdk'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type {
-  AccessRole,
-  ActiveRunContext,
-  ConversationBinding,
-  ConversationKind,
-  PluginSettings,
-  WorkspaceSummary
-} from '../shared/types.js'
+import type { AccessRole, PluginSettings } from '../shared/types.js'
 import {
   makeDeclineRateLimitKey,
   parseAccessList,
@@ -21,87 +13,21 @@ import {
   type PairingManager
 } from './access-control.js'
 import type { OrcaBotBridge } from './bot-bridge.js'
-import {
-  buildAutomationListCard,
-  buildLockedCard,
-  buildMultiTerminalPickerCard,
-  buildSessionListCard,
-  buildWorkspaceListCard,
-  extractCallbackAction
-} from './cards.js'
+import { buildBotListCard, buildLockedCard, extractCallbackAction } from './cards.js'
 import { makeBindingId, type ConfigStore } from './config-store.js'
-import {
-  buildMessagePrompt,
-  type MessageExtractor,
-  type RecentHistoryItem
-} from './context-builder.js'
+import { buildMessagePrompt, type RecentHistoryItem } from './context-builder.js'
 import { isSelfTuituiEvent, stripLeadingBotMention } from './helpers.js'
-import { redactSecrets, stripAnsi, truncateText } from './redact.js'
+import { redactSecrets, truncateText } from './redact.js'
 import type { TuituiManager } from './tuitui-manager.js'
-
-const PENDING_ROUTE_TTL_MS = 10 * 60 * 1000
-const DEFAULT_READ_LINES = 60
-const MAX_READ_LINES = 500
-const MAX_PENDING_ROUTE_MESSAGES = 200
-
-const RESUMABLE_AGENTS = [
-  'claude',
-  'codebuddy',
-  'codex',
-  'qoder',
-  'qoder-cn',
-  'qwen-code',
-  'gemini',
-  'antigravity',
-  'opencode',
-  'opencode2',
-  'pi',
-  'mimo-code',
-  'droid',
-  'grok',
-  'devin',
-  'omp',
-  'prime-agent',
-  'copilot',
-  'cursor',
-  'kimi',
-  'muse',
-  'zcode',
-  'dsh',
-  'jcode',
-  'kiro',
-  'hermes'
-] as const
-
-type ResumableAgent = (typeof RESUMABLE_AGENTS)[number]
-
-const KNOWN_AGENT_SET = new Set<string>(RESUMABLE_AGENTS)
-
-function isResumableAgent(agent: string): agent is ResumableAgent {
-  return KNOWN_AGENT_SET.has(agent)
-}
-
-interface PendingRouteMessage {
-  id: string
-  bindingId: string
-  workspaceId: string
-  workspaceName: string
-  kind: ConversationKind
-  targetId: string
-  sourceMessageId?: string
-  senderAccount: string
-  senderName: string
-  role: AccessRole
-  textToSend: string
-  preview: string
-  createdAt: number
-  expiresAt: number
-}
 
 interface MessageContext {
   kind: 'direct' | 'group'
   targetId: string
   toTarget: ToTarget
+  /** Where replies/errors go: Owner DM when `ownerDmSilent` is true, else `toTarget`. */
+  replyTarget: ToTarget
+  ownerDmSilent: boolean
+  unlistedGroup: boolean
   conversationKey: string
   conversationLabel: string
   messageId?: string
@@ -115,13 +41,12 @@ interface MessageContext {
 }
 
 export interface CommandRouterOptions {
-  orca: Pick<OrcaWorkerApi, 'host' | 'settings' | 'log'>
+  orca: Pick<OrcaWorkerApi, 'settings' | 'log'>
   configStore: ConfigStore
   accessControl: AccessControl
   pairingManager: PairingManager
   tuituiManager: TuituiManager
   botBridge: OrcaBotBridge
-  onRunStarted?: (ctx: ActiveRunContext) => void | Promise<void>
   onStateChanged?: () => void | Promise<void>
 }
 
@@ -145,16 +70,13 @@ function formatError(err: unknown, secrets: readonly string[]): string {
 }
 
 export class CommandRouter {
-  private readonly orca: Pick<OrcaWorkerApi, 'host' | 'settings' | 'log'>
+  private readonly orca: Pick<OrcaWorkerApi, 'settings' | 'log'>
   private readonly configStore: ConfigStore
   private readonly accessControl: AccessControl
   private readonly pairingManager: PairingManager
   private readonly tuituiManager: TuituiManager
   private readonly botBridge: OrcaBotBridge
-  private readonly onRunStarted?: (ctx: ActiveRunContext) => void | Promise<void>
   private readonly onStateChanged?: () => void | Promise<void>
-
-  private readonly pendingRouteMessages = new Map<string, PendingRouteMessage>()
 
   constructor(options: CommandRouterOptions) {
     this.orca = options.orca
@@ -163,7 +85,6 @@ export class CommandRouter {
     this.pairingManager = options.pairingManager
     this.tuituiManager = options.tuituiManager
     this.botBridge = options.botBridge
-    this.onRunStarted = options.onRunStarted
     this.onStateChanged = options.onStateChanged
   }
 
@@ -182,7 +103,7 @@ export class CommandRouter {
   }
 
   dispose(): void {
-    this.pendingRouteMessages.clear()
+    // Stateless router; no in-memory timers to clear
   }
 
   // ---------------------------------------------------------------------------
@@ -190,19 +111,21 @@ export class CommandRouter {
   // ---------------------------------------------------------------------------
 
   async handleChatMessage(kind: 'direct' | 'group', body: TuituiEventBody): Promise<void> {
-    const rawData = isRecord(body.data) ? (body.data as TuituiMessageData) : ({ msg_type: 'text' } as TuituiMessageData)
+    const rawData = isRecord(body.data)
+      ? (body.data as TuituiMessageData)
+      : ({ msg_type: 'text' } as TuituiMessageData)
     const senderAccount = (body.user_account ?? '').trim()
     const senderName = (body.user_name ?? '').trim() || senderAccount
     const groupId = (body.group_id ?? rawData.group_id ?? '').trim()
-    const messageId = typeof rawData.msgid === 'string' && rawData.msgid.trim() ? rawData.msgid.trim() : undefined
+    const messageId =
+      typeof rawData.msgid === 'string' && rawData.msgid.trim() ? rawData.msgid.trim() : undefined
 
-    if (this.isSelfMessage(body)) {
+    if (isSelfTuituiEvent(body, this.tuituiManager.getBotProfile())) {
       return
     }
 
     if (kind === 'group') {
       if (!groupId) return
-      // In group chats, only respond when explicitly @mentioned
       if (rawData.at_me !== true) {
         return
       }
@@ -213,10 +136,9 @@ export class CommandRouter {
     const targetId = kind === 'direct' ? senderAccount : groupId
     const toTarget: ToTarget = kind === 'direct' ? { accounts: [senderAccount] } : { groupId }
     const conversationKey = makeBindingId(kind, targetId)
+    const groupName = (body.group_name ?? rawData.group_name ?? '').trim()
     const conversationLabel =
-      kind === 'group'
-        ? (body.group_name ?? rawData.group_name ?? groupId).trim() || groupId
-        : senderName || senderAccount
+      kind === 'group' ? groupName || groupId : senderName || senderAccount
 
     const botProfile = this.tuituiManager.getBotProfile()
     const rawText = typeof rawData.text === 'string' ? rawData.text : ''
@@ -227,7 +149,7 @@ export class CommandRouter {
       rawData.at
     )
 
-    // 1. Special `/pair <code>` flow (DM only, executes BEFORE normal RBAC deny!)
+    // 1. Special `/pair <code>` flow (DM only, executes BEFORE normal RBAC deny)
     if (kind === 'direct') {
       const pairMatch = cleanedText.match(/^\/pair(?:\s+(\S+))?\s*$/i)
       if (pairMatch) {
@@ -242,8 +164,33 @@ export class CommandRouter {
       }
     }
 
-    // 2. RBAC + Bot-loop circuit breaker + Hourly unauthorized decline
     const settings = await this.configStore.getSettings()
+
+    // 2. Discover non-allowlisted groups on @bot (metadata only, 60s dedupe)
+    if (kind === 'group') {
+      const isAllowlisted = this.accessControl.isGroupOrChannelAllowlisted(
+        'group',
+        groupId,
+        undefined,
+        settings
+      )
+      if (!isAllowlisted) {
+        const isAdmin = parseAccessList(settings.adminAccounts).some(
+          (a) => a.toLowerCase() === senderAccount.toLowerCase()
+        )
+        await this.configStore
+          .recordDiscoveredTarget({
+            kind: 'group',
+            targetId: groupId,
+            name: groupName || undefined,
+            adminMentioned: isAdmin
+          })
+          .catch(() => {})
+        void this.onStateChanged?.()
+      }
+    }
+
+    // 3. RBAC + Bot-loop circuit breaker
     const decision = this.accessControl.evaluate(
       {
         kind,
@@ -268,12 +215,16 @@ export class CommandRouter {
         })
         .catch(() => {})
 
-      if (!decision.rateLimited) {
-        const declineKey = makeDeclineRateLimitKey(conversationKey, senderAccount || body.uid || 'unknown')
+      // In DMs, send a rate-limited polite hint; in groups, stay silent to avoid spam
+      if (kind === 'direct' && !decision.rateLimited) {
+        const declineKey = makeDeclineRateLimitKey(
+          conversationKey,
+          senderAccount || body.uid || 'unknown'
+        )
         if (this.accessControl.shouldSendUnauthorizedDecline(declineKey)) {
           await this.sendPlainText(
             toTarget,
-            '您好，当前账号或群聊暂无权限操作 Orca Bot。请联系管理员添加白名单，或由管理员在 Orca 面板生成配对码后私聊发送 /pair <6位配对码>。',
+            '您好，当前账号暂无权限操作 Orca Bot。请联系管理员添加白名单，或由管理员在 Orca 面板生成配对码后私聊发送 /pair <6位配对码>。',
             messageId
           )
         }
@@ -281,8 +232,12 @@ export class CommandRouter {
       return
     }
 
-    // 3. Emoji State Machine: mark inbound message with 👀
-    if (messageId) {
+    const ownerDmSilent =
+      kind === 'group' && decision.role === 'admin' && settings.groupReplyMode === 'owner-dm'
+    const replyTarget: ToTarget = ownerDmSilent ? { accounts: [senderAccount] } : toTarget
+
+    // 4. Emoji State Machine: mark inbound message with 👀 (skip in public group when owner-dm)
+    if (messageId && !ownerDmSilent) {
       await this.tuituiManager.setEmojiReaction(toTarget, messageId, '👀', false)
     }
 
@@ -291,6 +246,9 @@ export class CommandRouter {
       kind,
       targetId,
       toTarget,
+      replyTarget,
+      ownerDmSilent,
+      unlistedGroup: Boolean(decision.unlistedGroup),
       conversationKey,
       conversationLabel,
       messageId,
@@ -304,20 +262,37 @@ export class CommandRouter {
     }
 
     try {
+      // Non-owner read-only group members NEVER run slash commands or switch Bots
+      if (ctx.role === 'group_member') {
+        if (!ctx.cleanedText.trim()) {
+          if (!ownerDmSilent) {
+            await this.tuituiManager.clearImPendingEmoji(toTarget, messageId)
+          }
+          return
+        }
+        const keepPending = await this.routeGroupMemberMessage(ctx)
+        if (!keepPending && !ownerDmSilent) {
+          await this.tuituiManager.markImMessageDone(toTarget, messageId)
+        }
+        return
+      }
+
       if (cleanedText.startsWith('/')) {
         const keepPendingEmoji = await this.dispatchSlashCommand(ctx)
-        if (!keepPendingEmoji) {
+        if (!keepPendingEmoji && !ownerDmSilent) {
           await this.tuituiManager.markImMessageDone(toTarget, messageId)
         }
         return
       }
 
       const keepPendingEmoji = await this.routeNonSlashMessage(ctx)
-      if (!keepPendingEmoji) {
+      if (!keepPendingEmoji && !ownerDmSilent) {
         await this.tuituiManager.markImMessageDone(toTarget, messageId)
       }
     } catch (err) {
-      await this.tuituiManager.clearImPendingEmoji(toTarget, messageId)
+      if (!ownerDmSilent) {
+        await this.tuituiManager.clearImPendingEmoji(toTarget, messageId)
+      }
       const safeErr = formatError(err, dynamicSecrets)
       this.orca.log(`[router] Unhandled error processing message: ${safeErr}`)
       await this.configStore
@@ -330,7 +305,11 @@ export class CommandRouter {
           detail: safeErr
         })
         .catch(() => {})
-      await this.sendReply(toTarget, `❌ 处理请求时出错：${safeErr}`, messageId)
+      await this.sendReply(
+        replyTarget,
+        `❌ 处理请求时出错：${safeErr}`,
+        ownerDmSilent ? undefined : messageId
+      )
     }
   }
 
@@ -408,7 +387,7 @@ export class CommandRouter {
   }
 
   // ---------------------------------------------------------------------------
-  // Slash Commands (returns `true` if async run keeps `👀` pending)
+  // Slash Commands (returns `true` if async Bot run keeps `👀` pending)
   // ---------------------------------------------------------------------------
 
   private async dispatchSlashCommand(ctx: MessageContext): Promise<boolean> {
@@ -433,60 +412,33 @@ export class CommandRouter {
       case 'status':
         await this.cmdStatus(ctx)
         return false
-      case 'projects':
-        await this.cmdProjects(ctx)
-        return false
-      case 'workspaces':
-        await this.cmdWorkspaces(ctx)
+      case 'bots':
+        await this.cmdBots(ctx)
         return false
       case 'bind':
-        await this.cmdBind(ctx, rest)
-        return false
       case 'bind-bot':
         await this.cmdBindBot(ctx, rest)
         return false
       case 'unbind':
         await this.cmdUnbind(ctx)
         return false
-      case 'launch':
-        return this.cmdLaunch(ctx, rest)
-      case 'new-wt':
-        await this.cmdNewWorktree(ctx, rest)
-        return false
-      case 'reply':
-        return this.cmdReply(ctx, rest)
-      case 'read':
-        await this.cmdRead(ctx, rest)
-        return false
-      case 'sessions':
-        await this.cmdSessions(ctx)
-        return false
-      case 'automations':
-        await this.cmdAutomations(ctx)
-        return false
-      case 'auto-add':
-        await this.cmdAutoAdd(ctx, rest)
-        return false
-      case 'stop':
-        await this.cmdStop(ctx, rest)
-        return false
       case 'pair':
         await this.sendReply(
-          ctx.toTarget,
+          ctx.replyTarget,
           '⚠️ `/pair` 仅支持在私聊中使用，请直接私聊机器人发送 `/pair <6位配对码>`。',
-          ctx.messageId
+          ctx.ownerDmSilent ? undefined : ctx.messageId
         )
         return false
       default: {
         // Check if `/<BotName> <prompt>` matches an enabled Orca Bot route
         const botRoute = await this.configStore.getBotRouteMeta(cmdRaw)
         if (botRoute && botRoute.enabled) {
-          return this.cmdDirectBot(ctx, botRoute.name, rest)
+          return this.dispatchPromptToBot(ctx, botRoute.name, rest)
         }
         await this.sendReply(
-          ctx.toTarget,
-          `未识别的命令 \`/${cmdRaw}\`。发送 \`/help\` 查看所有可用命令。`,
-          ctx.messageId
+          ctx.replyTarget,
+          `未识别的命令或 Bot 路由 \`/${cmdRaw}\`。发送 \`/help\` 或 \`/bots\` 查看可用列表。`,
+          ctx.ownerDmSilent ? undefined : ctx.messageId
         )
         return false
       }
@@ -501,38 +453,30 @@ export class CommandRouter {
     const isAdmin = this.accessControl.canPerform(ctx.role, 'admin')
 
     const bindingSummary = binding
-      ? binding.mode === 'workspace'
-        ? `工作区模式 → **${binding.workspaceName || binding.workspaceId}** (\`${binding.workspaceId}\`)`
-        : `Orca Bot 模式 → **${binding.botName}**`
-      : '未绑定（管理员可使用 `/bind <工作区>` 或 `/bind-bot <Bot名>` 绑定）'
+      ? `Orca Bot → **${binding.botName}**`
+      : ctx.settings.defaultBotName
+        ? `未单独绑定（将使用默认 Bot：**${ctx.settings.defaultBotName}**）`
+        : '未绑定（管理员可使用 `/bind-bot <Bot名>` 绑定或在面板设置默认 Bot）'
 
     const lines: string[] = [
-      `### 🤖 Orca Tuitui Bot 帮助`,
+      '### 🤖 Orca Tuitui Bot Bridge 帮助',
       `- **当前权限**: \`${ctx.role}\``,
-      `- **当前绑定**: ${bindingSummary}`,
+      `- **当前路由**: ${bindingSummary}`,
+      `- **群聊回复模式**: \`${ctx.settings.groupReplyMode}\``,
       '',
-      '**常用命令 (Operator / Admin):**',
-      '- `/help` — 查看帮助与绑定状态',
-      '- `/status` — 查看工作区、Agent 与终端状态',
-      '- `/projects` — 列出 Orca 项目',
-      '- `/workspaces` — 列出工作区并发送绑定卡片',
-      '- `/launch [agent] <prompt>` — 在绑定工作区启动 Agent',
-      '- `/reply [terminalId] <text>` — 向等待中或活跃终端发送回复',
-      '- `/read [terminalId] [lines]` — 读取终端最近输出（默认 60 行，最多 500 行）',
-      '- `/sessions` — 列出最近 Agent 会话并发送一键恢复卡片',
-      '- `/automations` — 查看 Orca 定时任务'
+      '**常用命令:**',
+      '- `/help` — 查看帮助与当前路由',
+      '- `/status` — 查看桥接状态、活跃请求与路由配置',
+      '- `/bots` — 列出已配置的 Orca Bot 路由并发送绑定卡片',
+      '- `/<BotName> <消息>` — 临时指定某个 Orca Bot 处理本条消息'
     ]
 
     if (isAdmin) {
       lines.push(
         '',
         '**管理员命令 (Admin):**',
-        '- `/bind <workspaceId|name>` — 将当前会话绑定到 Orca 工作区',
-        '- `/bind-bot <botName>` — 将当前会话绑定到 Orca Bot',
-        '- `/unbind` — 解除当前会话绑定',
-        '- `/new-wt <project> <name> [agent] [prompt]` — 创建新 Git Worktree',
-        '- `/auto-add <name> | <schedule> | <prompt>` — 创建定时任务',
-        '- `/stop [terminalId]` — 关闭绑定或指定终端'
+        '- `/bind-bot <botName>` — 将当前会话绑定到指定 Orca Bot',
+        '- `/unbind` — 解除当前会话绑定'
       )
     }
 
@@ -540,208 +484,59 @@ export class CommandRouter {
     if (enabledBots.length > 0) {
       lines.push(
         '',
-        '**直连 Orca Bot 路由:**',
+        '**可用 Orca Bot 路由:**',
         ...enabledBots.map(
-          (r) => `- \`/${r.name} <prompt>\`${r.description ? ` — ${r.description}` : ''}`
+          (r) => `- \`/${r.name} <消息>\`${r.description ? ` — ${r.description}` : ''}`
         )
       )
     }
 
-    await this.sendReply(ctx.toTarget, lines.join('\n'), ctx.messageId)
+    await this.sendReply(ctx.replyTarget, lines.join('\n'), ctx.ownerDmSilent ? undefined : ctx.messageId)
   }
 
   private async cmdStatus(ctx: MessageContext): Promise<void> {
-    const [binding, wsRes] = await Promise.all([
+    const [binding, botRoutes] = await Promise.all([
       this.configStore.findBindingByTarget(ctx.kind, ctx.targetId),
-      this.orca.host.call('workspace.list', { includeStatus: true })
+      this.configStore.listBotRoutes()
     ])
 
-    const lines: string[] = ['### 📊 Orca 运行状态']
-
-    if (binding?.mode === 'workspace' && binding.workspaceId) {
-      const ws = wsRes.workspaces.find((w) => w.id === binding.workspaceId)
-      const wsTitle = ws?.name || binding.workspaceName || binding.workspaceId
-      const branchPart = ws?.branch ? ` (${ws.branch})` : ''
-      const statePart = ws?.status?.state ? ` · ${ws.status.state}` : ''
-      lines.push(`- **绑定工作区**: ${wsTitle}${branchPart}${statePart}`)
-      lines.push(`- **工作区 ID**: \`${binding.workspaceId}\``)
-      if (binding.activeTerminalId) {
-        lines.push(`- **当前活跃终端**: \`${binding.activeTerminalId}\``)
-      }
-
-      try {
-        const { agents } = await this.orca.host.call('agents.list', {
-          workspaceId: binding.workspaceId
-        })
-        const terminalAgents = agents.filter((a) => a.terminalId !== null)
-        const nativeAgents = agents.filter((a) => a.terminalId === null)
-
-        if (terminalAgents.length > 0) {
-          lines.push('', '**终端 Agents:**')
-          for (const a of terminalAgents) {
-            const title = a.title ? ` — ${a.title}` : ''
-            lines.push(
-              `- [${a.state}] **${a.agent || 'agent'}** (\`${a.terminalId}\`)${title}`
-            )
-          }
-        } else {
-          lines.push('', '_当前工作区暂无运行中的终端 Agent。_')
-        }
-
-        if (nativeAgents.length > 0) {
-          lines.push(
-            '',
-            `_注：检测到 ${nativeAgents.length} 个 Orca 原生会话（Native Chat），原生会话在插件侧为只读状态，发送消息将自动路由到 CLI 终端。_`
-          )
-        }
-      } catch (err) {
-        lines.push(`- ⚠️ 查询工作区 Agents 失败：${formatError(err, ctx.dynamicSecrets)}`)
-      }
-    } else {
-      if (binding?.mode === 'orca-bot') {
-        lines.push(`- **当前绑定**: Orca Bot (\`${binding.botName ?? '未配置'}\`)`)
-      } else {
-        lines.push('- **当前绑定**: 未绑定')
-      }
-      lines.push('', `**所有工作区 (${wsRes.workspaces.length}):**`)
-      const shown = wsRes.workspaces.slice(0, 15)
-      if (shown.length === 0) {
-        lines.push('_当前无可用工作区。_')
-      } else {
-        for (const ws of shown) {
-          const branch = ws.branch ? ` (${ws.branch})` : ''
-          const status = ws.status?.state ? ` · ${ws.status.state}` : ''
-          const terms =
-            ws.status?.terminalCount !== undefined ? ` · ${ws.status.terminalCount} 终端` : ''
-          lines.push(`- **${ws.name}**${branch}${status}${terms} \`${ws.id}\``)
-        }
-      }
-    }
-
-    await this.sendReply(ctx.toTarget, lines.join('\n'), ctx.messageId)
-  }
-
-  private async cmdProjects(ctx: MessageContext): Promise<void> {
-    const { projects } = await this.orca.host.call('project.list')
-    const visible = projects.filter((p) => !p.hidden)
-    if (visible.length === 0) {
-      await this.sendReply(ctx.toTarget, '当前 Orca 主机上没有可见项目。', ctx.messageId)
-      return
-    }
-    const lines = [
-      `### 📂 Orca 项目列表 (${visible.length})`,
-      ...visible.slice(0, 30).map((p) => {
-        const host = p.hostId ? ` · ${p.hostId}` : ''
-        return `- **${p.name}** (${p.kind}${host}) \`${p.id}\``
-      })
+    const enabledCount = botRoutes.filter((r) => r.enabled).length
+    const lines: string[] = [
+      '### 📊 Orca Tuitui Bot Bridge 状态',
+      `- **连接状态**: \`${this.tuituiManager.getStatus()}\``,
+      `- **默认 Bot**: ${ctx.settings.defaultBotName ? `**${ctx.settings.defaultBotName}**` : '_未设置_'}`,
+      `- **当前会话绑定**: ${binding ? `**${binding.botName}**` : '_未单独绑定_'}`,
+      `- **群聊回复模式**: \`${ctx.settings.groupReplyMode}\``,
+      `- **进行中请求**: ${this.botBridge.getPendingCount()} 个`,
+      `- **已启用 Bot 路由**: ${enabledCount} / ${botRoutes.length} 条`
     ]
-    await this.sendReply(ctx.toTarget, lines.join('\n'), ctx.messageId)
+
+    await this.sendReply(ctx.replyTarget, lines.join('\n'), ctx.ownerDmSilent ? undefined : ctx.messageId)
   }
 
-  private async cmdWorkspaces(ctx: MessageContext): Promise<void> {
-    const [binding, wsRes] = await Promise.all([
+  private async cmdBots(ctx: MessageContext): Promise<void> {
+    const [binding, routes] = await Promise.all([
       this.configStore.findBindingByTarget(ctx.kind, ctx.targetId),
-      this.orca.host.call('workspace.list', { includeStatus: true })
+      this.configStore.listBotRoutes()
     ])
-
-    const summaries: WorkspaceSummary[] = wsRes.workspaces.map((ws) => ({
-      id: ws.id,
-      name: ws.name,
-      kind: ws.kind,
-      project: ws.project,
-      projectId: ws.projectId,
-      branch: ws.branch,
-      hostId: ws.hostId,
-      statusState: ws.status?.state,
-      terminalCount: ws.status?.terminalCount,
-      unread: ws.status?.unread,
-      lastActivityAt: ws.status?.lastActivityAt
-    }))
-
-    const card = buildWorkspaceListCard(
-      summaries,
-      binding?.mode === 'workspace' ? binding.workspaceId : undefined
-    )
-    await this.tuituiManager.sendInteractive(ctx.toTarget, card)
-  }
-
-  private async cmdBind(ctx: MessageContext, arg: string): Promise<void> {
-    if (!this.accessControl.canPerform(ctx.role, 'admin')) {
-      await this.sendReply(ctx.toTarget, '❌ 仅管理员 (Admin) 可执行 `/bind` 命令。', ctx.messageId)
-      return
-    }
-
-    const query = arg.trim()
-    if (!query) {
-      await this.sendReply(
-        ctx.toTarget,
-        '用法：`/bind <workspaceId|工作区名>`（也可发送 `/workspaces` 通过卡片一键绑定）',
-        ctx.messageId
-      )
-      return
-    }
-
-    const { workspaces } = await this.orca.host.call('workspace.list', { includeStatus: true })
-    const lower = query.toLowerCase()
-    let matched =
-      workspaces.find((w) => w.id === query) ??
-      workspaces.find((w) => w.name.toLowerCase() === lower)
-
-    if (!matched) {
-      const partials = workspaces.filter(
-        (w) => w.name.toLowerCase().includes(lower) || w.id.toLowerCase().includes(lower)
-      )
-      if (partials.length === 1) {
-        matched = partials[0]
-      } else if (partials.length > 1) {
-        const list = partials
-          .slice(0, 8)
-          .map((w) => `- **${w.name}** (\`${w.id}\`)`)
-          .join('\n')
-        await this.sendReply(
-          ctx.toTarget,
-          `匹配到多个工作区，请指定更精确的名称或 ID：\n${list}`,
-          ctx.messageId
-        )
-        return
-      }
-    }
-
-    if (!matched) {
-      await this.sendReply(
-        ctx.toTarget,
-        `❌ 未找到工作区 "${query}"，请发送 \`/workspaces\` 查看可用列表。`,
-        ctx.messageId
-      )
-      return
-    }
-
-    const existing = await this.configStore.findBindingByTarget(ctx.kind, ctx.targetId)
-    await this.configStore.upsertBinding({
-      kind: ctx.kind,
-      targetId: ctx.targetId,
-      label: ctx.conversationLabel,
-      mode: 'workspace',
-      workspaceId: matched.id,
-      workspaceName: matched.name,
-      defaultAgent: existing?.defaultAgent,
-      notifyStates: existing?.notifyStates ?? ['blocked', 'waiting', 'done']
-    })
-
-    await this.sendReply(
-      ctx.toTarget,
-      `✅ 已将当前会话绑定到工作区 **${matched.name}** (\`${matched.id}\`)。现在直接发送消息即可与该工作区交互。`,
-      ctx.messageId
-    )
-    await this.onStateChanged?.()
+    const card = buildBotListCard(routes, binding?.botName, ctx.settings.defaultBotName)
+    await this.tuituiManager.sendInteractive(ctx.replyTarget, card)
   }
 
   private async cmdBindBot(ctx: MessageContext, arg: string): Promise<void> {
     if (!this.accessControl.canPerform(ctx.role, 'admin')) {
       await this.sendReply(
-        ctx.toTarget,
+        ctx.replyTarget,
         '❌ 仅管理员 (Admin) 可执行 `/bind-bot` 命令。',
-        ctx.messageId
+        ctx.ownerDmSilent ? undefined : ctx.messageId
+      )
+      return
+    }
+    if (ctx.unlistedGroup) {
+      await this.sendReply(
+        ctx.replyTarget,
+        '❌ 非白名单群聊不支持直接绑定，请先在 Orca 面板的「发现的群」里将其加入白名单。',
+        ctx.ownerDmSilent ? undefined : ctx.messageId
       )
       return
     }
@@ -753,483 +548,120 @@ export class CommandRouter {
         routes.length > 0
           ? `\n可用 Bot：${routes.map((r) => `\`${r.name}\`${r.enabled ? '' : '(已禁用)'}`).join('、')}`
           : '\n当前未配置任何 Orca Bot 路由，请先在 Orca 面板中添加。'
-      await this.sendReply(ctx.toTarget, `用法：\`/bind-bot <botName>\`${hint}`, ctx.messageId)
+      await this.sendReply(
+        ctx.replyTarget,
+        `用法：\`/bind-bot <botName>\`${hint}`,
+        ctx.ownerDmSilent ? undefined : ctx.messageId
+      )
       return
     }
 
     const route = await this.configStore.getBotRouteMeta(botName)
     if (!route) {
       await this.sendReply(
-        ctx.toTarget,
+        ctx.replyTarget,
         `❌ 未找到名为 "${botName}" 的 Orca Bot 路由，请先在 Orca 面板中配置。`,
-        ctx.messageId
+        ctx.ownerDmSilent ? undefined : ctx.messageId
       )
       return
     }
 
-    const existing = await this.configStore.findBindingByTarget(ctx.kind, ctx.targetId)
     await this.configStore.upsertBinding({
       kind: ctx.kind,
       targetId: ctx.targetId,
       label: ctx.conversationLabel,
-      mode: 'orca-bot',
-      botName: route.name,
-      notifyStates: existing?.notifyStates ?? ['blocked', 'waiting', 'done']
+      botName: route.name
     })
 
     const warn = route.enabled ? '' : '\n⚠️ 注意：该 Bot 路由当前处于禁用状态，请在 Orca 面板中启用。'
     await this.sendReply(
-      ctx.toTarget,
+      ctx.replyTarget,
       `✅ 已将当前会话绑定到 Orca Bot **${route.name}**。${warn}`,
-      ctx.messageId
+      ctx.ownerDmSilent ? undefined : ctx.messageId
     )
     await this.onStateChanged?.()
   }
 
   private async cmdUnbind(ctx: MessageContext): Promise<void> {
     if (!this.accessControl.canPerform(ctx.role, 'admin')) {
-      await this.sendReply(ctx.toTarget, '❌ 仅管理员 (Admin) 可执行 `/unbind` 命令。', ctx.messageId)
+      await this.sendReply(
+        ctx.replyTarget,
+        '❌ 仅管理员 (Admin) 可执行 `/unbind` 命令。',
+        ctx.ownerDmSilent ? undefined : ctx.messageId
+      )
       return
     }
 
     const existing = await this.configStore.findBindingByTarget(ctx.kind, ctx.targetId)
     if (!existing) {
-      await this.sendReply(ctx.toTarget, '当前会话尚未绑定任何工作区或 Bot。', ctx.messageId)
+      await this.sendReply(
+        ctx.replyTarget,
+        '当前会话尚未绑定任何 Orca Bot。',
+        ctx.ownerDmSilent ? undefined : ctx.messageId
+      )
       return
     }
 
     await this.configStore.removeBinding(existing.id)
-    await this.sendReply(ctx.toTarget, '✅ 已解除当前会话的绑定。', ctx.messageId)
+    await this.sendReply(
+      ctx.replyTarget,
+      `✅ 已解除当前会话与 **${existing.botName}** 的绑定。`,
+      ctx.ownerDmSilent ? undefined : ctx.messageId
+    )
     await this.onStateChanged?.()
   }
 
-  private async cmdLaunch(ctx: MessageContext, arg: string): Promise<boolean> {
-    if (!this.accessControl.canPerform(ctx.role, 'launch')) {
-      await this.sendReply(ctx.toTarget, '❌ 您没有启动 Agent 的权限。', ctx.messageId)
-      return false
-    }
+  // ---------------------------------------------------------------------------
+  // Message Forwarding to Orca Bot Bridge
+  // ---------------------------------------------------------------------------
 
+  private async routeGroupMemberMessage(ctx: MessageContext): Promise<boolean> {
     const binding = await this.configStore.findBindingByTarget(ctx.kind, ctx.targetId)
-    if (!binding || binding.mode !== 'workspace' || !binding.workspaceId) {
+    const botName = await this.resolveDefaultBotName(binding?.botName, ctx.settings)
+    if (!botName) {
+      return false
+    }
+    return this.dispatchPromptToBot(ctx, botName, ctx.cleanedText)
+  }
+
+  private async routeNonSlashMessage(ctx: MessageContext): Promise<boolean> {
+    const binding = ctx.unlistedGroup
+      ? undefined
+      : await this.configStore.findBindingByTarget(ctx.kind, ctx.targetId)
+    const botName = await this.resolveDefaultBotName(binding?.botName, ctx.settings)
+
+    if (!botName) {
       await this.sendReply(
-        ctx.toTarget,
-        '❌ `/launch` 需要先绑定一个 Orca 工作区，请使用 `/bind <工作区>` 或 `/workspaces`。',
-        ctx.messageId
+        ctx.replyTarget,
+        '尚未配置默认 Orca Bot 或绑定当前会话。请在 Orca 右侧 Tuitui Bot 面板添加 Bot 路由，或使用 `/bots` / `/bind-bot <Bot名>`。',
+        ctx.ownerDmSilent ? undefined : ctx.messageId
       )
       return false
     }
 
-    const { token: maybeAgent, rest } = parseFirstToken(arg)
-    let agent = binding.defaultAgent || ctx.settings.defaultAgent
-    let userPrompt = arg.trim()
-
-    if (maybeAgent && KNOWN_AGENT_SET.has(maybeAgent.toLowerCase())) {
-      agent = maybeAgent.toLowerCase()
-      userPrompt = rest
-    }
-
-    if (!userPrompt) {
-      await this.sendReply(
-        ctx.toTarget,
-        '用法：`/launch [agent] <prompt>`\n示例：`/launch claude 检查最近的构建错误`',
-        ctx.messageId
-      )
-      return false
-    }
-
-    const built = buildMessagePrompt({
-      data: ctx.data,
-      userTextOverride: userPrompt,
-      senderName: ctx.senderName,
-      senderAccount: ctx.senderAccount,
-      role: ctx.role,
-      conversationKind: ctx.kind,
-      conversationLabel: ctx.conversationLabel,
-      dynamicSecrets: ctx.dynamicSecrets,
-      extractor: this.getSdkExtractor()
-    })
-
-    const launched = await this.orca.host.call('agent.launch', {
-      workspaceId: binding.workspaceId,
-      agent,
-      prompt: built.prompt
-    })
-
-    await this.configStore.updateBindingActiveTerminal(binding.id, launched.terminalId)
-
-    await this.registerRun({
-      terminalId: launched.terminalId,
-      workspaceId: binding.workspaceId,
-      bindingId: binding.id,
-      kind: ctx.kind,
-      targetId: ctx.targetId,
-      sourceMessageId: ctx.messageId ?? '',
-      agent,
-      senderAccount: ctx.senderAccount
-    })
-
-    await this.sendReply(
-      ctx.toTarget,
-      `🚀 已在工作区 **${binding.workspaceName || binding.workspaceId}** 启动 \`${agent}\` (terminal: \`${launched.terminalId}\`)。`,
-      ctx.messageId
-    )
-    return true
+    return this.dispatchPromptToBot(ctx, botName, ctx.cleanedText)
   }
 
-  private async cmdNewWorktree(ctx: MessageContext, arg: string): Promise<void> {
-    if (!this.accessControl.canPerform(ctx.role, 'admin')) {
-      await this.sendReply(
-        ctx.toTarget,
-        '❌ 仅管理员 (Admin) 可执行 `/new-wt` 命令。',
-        ctx.messageId
-      )
-      return
-    }
-
-    const { token: projectQuery, rest: afterProject } = parseFirstToken(arg)
-    const { token: wtName, rest: afterName } = parseFirstToken(afterProject)
-    if (!projectQuery || !wtName) {
-      await this.sendReply(
-        ctx.toTarget,
-        '用法：`/new-wt <project> <name> [agent] [prompt]`\n示例：`/new-wt my-repo feat-login claude 实现登录页面`',
-        ctx.messageId
-      )
-      return
-    }
-
-    const { projects } = await this.orca.host.call('project.list')
-    const lower = projectQuery.toLowerCase()
-    const gitProjects = projects.filter((p) => p.kind === 'git')
-    const searchPool = gitProjects.length > 0 ? gitProjects : projects
-    const matched =
-      searchPool.find((p) => p.id === projectQuery) ??
-      searchPool.find((p) => p.name.toLowerCase() === lower) ??
-      searchPool.find((p) => p.name.toLowerCase().includes(lower))
-
-    if (!matched) {
-      await this.sendReply(
-        ctx.toTarget,
-        `❌ 未找到项目 "${projectQuery}"，请先发送 \`/projects\` 查看项目列表。`,
-        ctx.messageId
-      )
-      return
-    }
-
-    let agent: string | undefined
-    let prompt: string | undefined
-    if (afterName) {
-      const { token: maybeAgent, rest: maybePrompt } = parseFirstToken(afterName)
-      if (maybeAgent && KNOWN_AGENT_SET.has(maybeAgent.toLowerCase())) {
-        agent = maybeAgent.toLowerCase()
-        prompt = maybePrompt || undefined
-      } else {
-        agent = ctx.settings.defaultAgent
-        prompt = afterName
-      }
-    }
-
-    const created = await this.orca.host.call('workspace.create', {
-      projectId: matched.id,
-      ...(matched.hostId ? { hostId: matched.hostId } : {}),
-      name: wtName,
-      ...(agent ? { agent } : {}),
-      ...(prompt ? { prompt } : {})
-    })
-
-    const extra = created.terminalId
-      ? `\n已同时启动 \`${agent}\` (terminal: \`${created.terminalId}\`)。`
-      : ''
-    await this.sendReply(
-      ctx.toTarget,
-      `✅ 已在项目 **${matched.name}** 创建 Worktree **${wtName}** (\`${created.workspaceId}\`)。${extra}\n可使用 \`/bind ${created.workspaceId}\` 将当前会话绑定到新工作区。`,
-      ctx.messageId
-    )
-  }
-
-  private async cmdReply(ctx: MessageContext, arg: string): Promise<boolean> {
-    if (!this.accessControl.canPerform(ctx.role, 'reply')) {
-      await this.sendReply(ctx.toTarget, '❌ 您没有向终端发送回复的权限。', ctx.messageId)
-      return false
-    }
-
-    const binding = await this.configStore.findBindingByTarget(ctx.kind, ctx.targetId)
-    if (!binding || binding.mode !== 'workspace' || !binding.workspaceId) {
-      await this.sendReply(ctx.toTarget, '❌ 当前会话未绑定 Orca 工作区。', ctx.messageId)
-      return false
-    }
-
-    const trimmed = arg.trim()
-    if (!trimmed) {
-      await this.sendReply(ctx.toTarget, '用法：`/reply [terminalId] <回复内容>`', ctx.messageId)
-      return false
-    }
-
-    const { terminals } = await this.orca.host.call('terminal.list', {
-      workspaceId: binding.workspaceId
-    })
-    const { token: firstTok, rest } = parseFirstToken(trimmed)
-    const explicitTerminal = terminals.find((t) => t.id === firstTok)
-
-    let targetTerminalId: string | undefined
-    let replyText = trimmed
-
-    if (explicitTerminal && rest) {
-      targetTerminalId = explicitTerminal.id
-      replyText = rest
-    } else {
-      const { agents } = await this.orca.host.call('agents.list', {
-        workspaceId: binding.workspaceId
-      })
-      const waiting = agents.filter(
-        (a): a is typeof a & { terminalId: string } =>
-          a.terminalId !== null && (a.state === 'blocked' || a.state === 'waiting')
-      )
-
-      if (waiting.length === 1) {
-        targetTerminalId = waiting[0].terminalId
-      } else if (waiting.length > 1) {
-        await this.sendMultiTerminalPicker(ctx, binding, waiting, replyText)
-        return false
-      } else if (
-        binding.activeTerminalId &&
-        terminals.some((t) => t.id === binding.activeTerminalId)
-      ) {
-        targetTerminalId = binding.activeTerminalId
-      } else if (terminals.length === 1) {
-        targetTerminalId = terminals[0].id
-      }
-    }
-
-    if (!targetTerminalId) {
-      await this.sendReply(
-        ctx.toTarget,
-        '❌ 未找到可用的目标终端。请使用 `/status` 查看终端列表或使用 `/launch` 启动新 Agent。',
-        ctx.messageId
-      )
-      return false
-    }
-
-    await this.orca.host.call('terminal.sendText', {
-      terminalId: targetTerminalId,
-      text: replyText,
-      enter: true
-    })
-
-    await this.configStore.updateBindingActiveTerminal(binding.id, targetTerminalId)
-    await this.registerRun({
-      terminalId: targetTerminalId,
-      workspaceId: binding.workspaceId,
-      bindingId: binding.id,
-      kind: ctx.kind,
-      targetId: ctx.targetId,
-      sourceMessageId: ctx.messageId ?? '',
-      senderAccount: ctx.senderAccount
-    })
-
-    await this.sendReply(
-      ctx.toTarget,
-      `📨 已发送到终端 \`${targetTerminalId}\`。`,
-      ctx.messageId
-    )
-    return true
-  }
-
-  private async cmdRead(ctx: MessageContext, arg: string): Promise<void> {
-    if (!this.accessControl.canPerform(ctx.role, 'read')) {
-      await this.sendReply(ctx.toTarget, '❌ 您没有读取终端输出的权限。', ctx.messageId)
-      return
-    }
-
-    const binding = await this.configStore.findBindingByTarget(ctx.kind, ctx.targetId)
-    if (!binding || binding.mode !== 'workspace' || !binding.workspaceId) {
-      await this.sendReply(ctx.toTarget, '❌ 当前会话未绑定 Orca 工作区。', ctx.messageId)
-      return
-    }
-
-    const parts = arg.trim().split(/\s+/).filter(Boolean)
-    let explicitTerminalId: string | undefined
-    let linesCount = DEFAULT_READ_LINES
-
-    if (parts.length === 1) {
-      const asNum = Number(parts[0])
-      if (Number.isInteger(asNum) && asNum > 0) {
-        linesCount = Math.max(1, Math.min(MAX_READ_LINES, asNum))
-      } else {
-        explicitTerminalId = parts[0]
-      }
-    } else if (parts.length >= 2) {
-      explicitTerminalId = parts[0]
-      const asNum = Number(parts[1])
-      if (Number.isInteger(asNum) && asNum > 0) {
-        linesCount = Math.max(1, Math.min(MAX_READ_LINES, asNum))
-      }
-    }
-
-    const { terminals } = await this.orca.host.call('terminal.list', {
-      workspaceId: binding.workspaceId
-    })
-    let terminalId =
-      explicitTerminalId && terminals.some((t) => t.id === explicitTerminalId)
-        ? explicitTerminalId
-        : undefined
-
-    if (!terminalId && binding.activeTerminalId && terminals.some((t) => t.id === binding.activeTerminalId)) {
-      terminalId = binding.activeTerminalId
-    }
-    if (!terminalId && terminals.length > 0) {
-      terminalId = terminals[0].id
-    }
-
-    if (!terminalId) {
-      await this.sendReply(ctx.toTarget, '当前绑定工作区没有活跃终端可读。', ctx.messageId)
-      return
-    }
-
-    const readRes = await this.orca.host.call('terminal.read', {
-      terminalId,
-      maxLines: linesCount
-    })
-    const cleaned = redactSecrets(stripAnsi(readRes.lines.join('\n')).trim(), ctx.dynamicSecrets)
-    const output = cleaned
-      ? `\`\`\`text\n${cleaned}\n\`\`\``
-      : '_（终端暂无输出内容）_'
-
-    await this.tuituiManager.sendMarkdownOrAttachment(ctx.toTarget, output, {
-      filename: `terminal-${terminalId.slice(0, 8)}.log`,
-      referenceMessageId: ctx.messageId
-    })
-  }
-
-  private async cmdSessions(ctx: MessageContext): Promise<void> {
-    const binding = await this.configStore.findBindingByTarget(ctx.kind, ctx.targetId)
-    const { sessions } = await this.orca.host.call('agent.listSessions', {
-      ...(binding?.mode === 'workspace' && binding.workspaceId
-        ? { workspaceId: binding.workspaceId }
-        : {}),
-      limit: 10
-    })
-
-    const card = buildSessionListCard(
-      sessions.map((s) => ({
-        sessionId: s.sessionId,
-        agent: s.agent,
-        title: s.title,
-        workspaceId: s.workspaceId,
-        branch: s.branch,
-        updatedAt: s.updatedAt,
-        running: s.running
-      }))
-    )
-    await this.tuituiManager.sendInteractive(ctx.toTarget, card)
-  }
-
-  private async cmdAutomations(ctx: MessageContext): Promise<void> {
-    const { automations } = await this.orca.host.call('automation.list')
-    const card = buildAutomationListCard(
-      automations.map((a) => ({
-        id: a.id,
-        name: a.name,
-        agent: a.agent,
-        schedule: a.schedule,
-        enabled: a.enabled
-      }))
-    )
-    await this.tuituiManager.sendInteractive(ctx.toTarget, card)
-  }
-
-  private async cmdAutoAdd(ctx: MessageContext, arg: string): Promise<void> {
-    if (!this.accessControl.canPerform(ctx.role, 'admin')) {
-      await this.sendReply(
-        ctx.toTarget,
-        '❌ 仅管理员 (Admin) 可执行 `/auto-add` 创建定时任务。',
-        ctx.messageId
-      )
-      return
-    }
-
-    const parts = arg
-      .split('|')
-      .map((s) => s.trim())
-      .filter(Boolean)
-
-    if (parts.length < 3) {
-      await this.sendReply(
-        ctx.toTarget,
-        '用法：`/auto-add <名称> | <Cron 表达式> | <Prompt>`\n示例：`/auto-add 每日巡检 | 0 9 * * 1-5 | 检查仓库未关闭的 PR 并总结`',
-        ctx.messageId
-      )
-      return
-    }
-
-    const [name, schedule, ...promptParts] = parts
-    const prompt = promptParts.join(' | ').trim()
-    const binding = await this.configStore.findBindingByTarget(ctx.kind, ctx.targetId)
-    const agent = binding?.defaultAgent || ctx.settings.defaultAgent
-
-    const created = await this.orca.host.call('automation.create', {
-      name,
-      schedule,
-      prompt,
-      agent,
-      ...(binding?.mode === 'workspace' && binding.workspaceId
-        ? { workspaceId: binding.workspaceId }
-        : {}),
-      enabled: true
-    })
-
-    await this.sendReply(
-      ctx.toTarget,
-      `✅ 已创建定时任务 **${name}** (\`${created.automationId}\`)，Agent: \`${agent}\`，计划: \`${schedule}\`。`,
-      ctx.messageId
-    )
-  }
-
-  private async cmdStop(ctx: MessageContext, arg: string): Promise<void> {
-    if (!this.accessControl.canPerform(ctx.role, 'admin')) {
-      await this.sendReply(ctx.toTarget, '❌ 仅管理员 (Admin) 可执行 `/stop` 命令。', ctx.messageId)
-      return
-    }
-
-    const binding = await this.configStore.findBindingByTarget(ctx.kind, ctx.targetId)
-    const terminalId = arg.trim() || binding?.activeTerminalId || ''
-    if (!terminalId) {
-      await this.sendReply(
-        ctx.toTarget,
-        '❌ 未指定终端 ID，且当前绑定没有记录活跃终端。用法：`/stop [terminalId]`',
-        ctx.messageId
-      )
-      return
-    }
-
-    await this.orca.host.call('terminal.close', { terminalId })
-    if (binding && binding.activeTerminalId === terminalId) {
-      await this.configStore.updateBindingActiveTerminal(binding.id, null)
-    }
-
-    await this.sendReply(ctx.toTarget, `⏹ 已关闭终端 \`${terminalId}\`。`, ctx.messageId)
-  }
-
-  private async cmdDirectBot(
+  private async dispatchPromptToBot(
     ctx: MessageContext,
     botName: string,
-    promptArg: string
+    promptBody: string
   ): Promise<boolean> {
-    if (!this.accessControl.canPerform(ctx.role, 'reply')) {
-      await this.sendReply(ctx.toTarget, '❌ 您没有调用 Orca Bot 的权限。', ctx.messageId)
-      return false
-    }
-    const recentHistory = await this.fetchRecentGroupHistorySafe(ctx)
+    const recentGroupMessages =
+      ctx.kind === 'group' && ctx.settings.recentGroupContextLimit > 0 && !ctx.unlistedGroup
+        ? await this.fetchRecentGroupHistorySafe(ctx.toTarget, ctx.settings.recentGroupContextLimit)
+        : undefined
+
     const built = buildMessagePrompt({
       data: ctx.data,
-      userTextOverride: promptArg || undefined,
+      userTextOverride: promptBody,
       senderName: ctx.senderName,
       senderAccount: ctx.senderAccount,
       role: ctx.role,
       conversationKind: ctx.kind,
       conversationLabel: ctx.conversationLabel,
-      recentGroupMessages: recentHistory,
-      dynamicSecrets: ctx.dynamicSecrets,
-      extractor: this.getSdkExtractor()
+      recentGroupMessages,
+      dynamicSecrets: ctx.dynamicSecrets
     })
 
     const res = await this.botBridge.dispatchToBot({
@@ -1241,618 +673,152 @@ export class CommandRouter {
       senderAccount: ctx.senderAccount,
       senderName: ctx.senderName,
       senderRole: ctx.role,
+      unlistedGroup: ctx.unlistedGroup,
       text: built.prompt
     })
 
     if (!res.ok) {
-      await this.tuituiManager.clearImPendingEmoji(ctx.toTarget, ctx.messageId)
-      await this.sendReply(ctx.toTarget, `❌ ${res.error ?? '调用 Orca Bot 失败。'}`, ctx.messageId)
+      await this.sendReply(
+        ctx.replyTarget,
+        `❌ ${res.error ?? '转发到 Orca Bot 失败。'}`,
+        ctx.ownerDmSilent ? undefined : ctx.messageId
+      )
       return false
     }
 
+    // Keep 👀 pending until tuitui_bridge_complete / fail / timeout flips it
     return true
   }
 
   // ---------------------------------------------------------------------------
-  // Smart Priority Routing for Non-Slash Messages
+  // Interactive Card Callback (`interactive_action`)
   // ---------------------------------------------------------------------------
 
-  private async routeNonSlashMessage(ctx: MessageContext): Promise<boolean> {
-    if (!this.accessControl.canPerform(ctx.role, 'reply')) {
-      await this.sendReply(ctx.toTarget, '❌ 您没有向工作区或 Bot 发送消息的权限。', ctx.messageId)
-      return false
-    }
-    const binding = await this.configStore.findBindingByTarget(ctx.kind, ctx.targetId)
-    if (!binding) {
-      await this.sendReply(
-        ctx.toTarget,
-        '当前会话尚未绑定 Orca 工作区或 Bot。请发送 `/workspaces` 查看可用工作区，或由管理员发送 `/bind <工作区>` / `/bind-bot <Bot名>` 进行绑定。',
-        ctx.messageId
-      )
-      return false
-    }
+  private async handleInteractiveAction(body: TuituiEventBody): Promise<void> {
+    if (!isRecord(body.data)) return
+    const callback = body.data as unknown as TuituiInteractiveCallbackMessage
+    const { payload } = extractCallbackAction(callback)
+    if (!payload) return
 
-    // Mode A: Orca Bot Bridge
-    if (binding.mode === 'orca-bot') {
-      if (!binding.botName) {
-        await this.sendReply(
-          ctx.toTarget,
-          '❌ 当前会话绑定为 `orca-bot` 模式，但未指定 Bot 名称，请使用 `/bind-bot <Bot名>` 重新绑定。',
-          ctx.messageId
-        )
-        return false
-      }
-      return this.cmdDirectBot(ctx, binding.botName, ctx.cleanedText)
-    }
-
-    // Mode B: Direct Orca Workspace Control
-    const workspaceId = binding.workspaceId
-    if (!workspaceId) {
-      await this.sendReply(
-        ctx.toTarget,
-        '❌ 当前绑定缺少有效的工作区 ID，请由管理员重新执行 `/bind <工作区>`。',
-        ctx.messageId
-      )
-      return false
-    }
-
-    const builtDirect = buildMessagePrompt({
-      data: ctx.data,
-      userTextOverride: ctx.cleanedText,
-      senderName: ctx.senderName,
-      senderAccount: ctx.senderAccount,
-      role: ctx.role,
-      conversationKind: ctx.kind,
-      conversationLabel: ctx.conversationLabel,
-      dynamicSecrets: ctx.dynamicSecrets,
-      extractor: this.getSdkExtractor()
-    })
-    // If the message contains untrusted quotes/forwards/media, send the full isolated prompt;
-    // otherwise send the clean user text directly so interactive CLI prompts (`y`/`n`/short replies) work naturally.
-    const terminalReplyText = builtDirect.referenceContext
-      ? builtDirect.prompt
-      : builtDirect.userText
-
-    // Step 1: Query agents in bound workspace (only terminal agents where terminalId !== null)
-    const { agents } = await this.orca.host.call('agents.list', { workspaceId })
-    const terminalAgents = agents.filter(
-      (a): a is typeof a & { terminalId: string } => a.terminalId !== null
-    )
-    const nativeOnlyAgents = agents.filter((a) => a.terminalId === null)
-
-    // Step 2: Check blocked or waiting terminals
-    const waitingTerminals = terminalAgents.filter(
-      (a) => a.state === 'blocked' || a.state === 'waiting'
-    )
-
-    if (waitingTerminals.length === 1) {
-      const target = waitingTerminals[0]
-      await this.orca.host.call('terminal.sendText', {
-        terminalId: target.terminalId,
-        text: terminalReplyText,
-        enter: true
-      })
-      await this.configStore.updateBindingActiveTerminal(binding.id, target.terminalId)
-      await this.registerRun({
-        terminalId: target.terminalId,
-        workspaceId,
-        bindingId: binding.id,
-        kind: ctx.kind,
-        targetId: ctx.targetId,
-        sourceMessageId: ctx.messageId ?? '',
-        agent: target.agent ?? undefined,
-        senderAccount: ctx.senderAccount
-      })
-      return true
-    }
-
-    if (waitingTerminals.length > 1) {
-      await this.sendMultiTerminalPicker(ctx, binding, waitingTerminals, terminalReplyText)
-      return false
-    }
-
-    // Step 3: Check if binding.activeTerminalId is still alive in terminal.list
-    if (binding.activeTerminalId) {
-      const { terminals } = await this.orca.host.call('terminal.list', { workspaceId })
-      if (terminals.some((t) => t.id === binding.activeTerminalId)) {
-        await this.orca.host.call('terminal.sendText', {
-          terminalId: binding.activeTerminalId,
-          text: terminalReplyText,
-          enter: true
-        })
-        await this.registerRun({
-          terminalId: binding.activeTerminalId,
-          workspaceId,
-          bindingId: binding.id,
-          kind: ctx.kind,
-          targetId: ctx.targetId,
-          sourceMessageId: ctx.messageId ?? '',
-          senderAccount: ctx.senderAccount
-        })
-        return true
-      }
-    }
-
-    // Step 4: Idle workspace -> auto-launch default CLI agent with safe [REFERENCE_CONTEXT] prompt
-    const recentHistory = await this.fetchRecentGroupHistorySafe(ctx)
-    const builtLaunch = buildMessagePrompt({
-      data: ctx.data,
-      userTextOverride: ctx.cleanedText,
-      senderName: ctx.senderName,
-      senderAccount: ctx.senderAccount,
-      role: ctx.role,
-      conversationKind: ctx.kind,
-      conversationLabel: ctx.conversationLabel,
-      recentGroupMessages: recentHistory,
-      dynamicSecrets: ctx.dynamicSecrets,
-      extractor: this.getSdkExtractor()
-    })
-
-    const agent = binding.defaultAgent || ctx.settings.defaultAgent
-    const launched = await this.orca.host.call('agent.launch', {
-      workspaceId,
-      agent,
-      prompt: builtLaunch.prompt
-    })
-
-    await this.configStore.updateBindingActiveTerminal(binding.id, launched.terminalId)
-    await this.registerRun({
-      terminalId: launched.terminalId,
-      workspaceId,
-      bindingId: binding.id,
-      kind: ctx.kind,
-      targetId: ctx.targetId,
-      sourceMessageId: ctx.messageId ?? '',
-      agent,
-      senderAccount: ctx.senderAccount
-    })
-
-    const nativeNote =
-      nativeOnlyAgents.length > 0
-        ? `\n_注：当前工作区中的 ${nativeOnlyAgents.length} 个原生对话 (Native Chat) 在插件侧为只读状态，因此已为您启动新的 CLI 终端 Agent。_`
+    const rawRecord = body.data as Record<string, unknown>
+    const senderFromBody = (body.user_account ?? '').trim()
+    const senderFromUser = isRecord(rawRecord.user) && typeof rawRecord.user.account === 'string'
+      ? rawRecord.user.account.trim()
+      : ''
+    const senderFromSender =
+      isRecord(rawRecord.sender) && typeof rawRecord.sender.account === 'string'
+        ? rawRecord.sender.account.trim()
         : ''
-    await this.sendReply(
-      ctx.toTarget,
-      `🚀 已在工作区 **${binding.workspaceName || workspaceId}** 自动启动 \`${agent}\` (terminal: \`${launched.terminalId}\`)。${nativeNote}`,
-      ctx.messageId
-    )
-    return true
-  }
+    const senderAccount = senderFromBody || senderFromUser || senderFromSender
+    const senderName = (body.user_name ?? '').trim() || senderAccount
 
-  private async sendMultiTerminalPicker(
-    ctx: MessageContext,
-    binding: ConversationBinding,
-    waitingTerminals: ReadonlyArray<{
-      terminalId: string
-      title: string | null
-      agent: string | null
-      state: string
-    }>,
-    textToSend: string
-  ): Promise<void> {
-    this.pruneExpiredPendingMessages()
-    const pendingId = `pm_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`
-    const now = Date.now()
-    const preview = truncateText(ctx.cleanedText || textToSend, 160, 'head').text
-
-    this.pendingRouteMessages.set(pendingId, {
-      id: pendingId,
-      bindingId: binding.id,
-      workspaceId: binding.workspaceId!,
-      workspaceName: binding.workspaceName || binding.workspaceId!,
-      kind: ctx.kind,
-      targetId: ctx.targetId,
-      sourceMessageId: ctx.messageId,
-      senderAccount: ctx.senderAccount,
-      senderName: ctx.senderName,
-      role: ctx.role,
-      textToSend,
-      preview,
-      createdAt: now,
-      expiresAt: now + PENDING_ROUTE_TTL_MS
-    })
-
-    const card = buildMultiTerminalPickerCard({
-      workspaceName: binding.workspaceName || binding.workspaceId!,
-      pendingMessageId: pendingId,
-      messagePreview: preview,
-      terminals: waitingTerminals.map((t) => ({
-        terminalId: t.terminalId,
-        title: t.title,
-        agent: t.agent,
-        state: t.state
-      }))
-    })
-    await this.tuituiManager.sendInteractive(ctx.toTarget, card)
-  }
-
-  // ---------------------------------------------------------------------------
-  // Interactive Card Callbacks (`interactive_action`)
-  // ---------------------------------------------------------------------------
-
-  async handleInteractiveAction(body: TuituiEventBody): Promise<void> {
-    const callback: TuituiInteractiveCallbackMessage = isRecord(body.data)
-      ? (body.data as TuituiInteractiveCallbackMessage)
-      : (body as unknown as TuituiInteractiveCallbackMessage)
-
-    const userAccount = (
-      callback.user?.account ||
-      callback.sender?.account ||
-      body.user_account ||
-      ''
-    ).trim()
-    const userName =
-      (callback.user?.name || callback.sender?.name || body.user_name || '').trim() || userAccount
-
-    const convType = (callback.conversation?.type ?? '').toLowerCase()
-    const isGroup = convType === 'group' || Boolean(body.group_id)
-    const kind: 'direct' | 'group' = isGroup ? 'group' : 'direct'
-    const targetId = isGroup
-      ? (callback.conversation?.targeted || body.group_id || '').trim()
-      : (callback.conversation?.targeted || userAccount).trim()
-
-    if (!targetId) return
-    const toTarget: ToTarget = kind === 'group' ? { groupId: targetId } : { accounts: [targetId] }
-    const conversationKey = makeBindingId(kind, targetId)
+    const groupId = (body.group_id ?? (typeof rawRecord.group_id === 'string' ? rawRecord.group_id : '')).trim()
+    const kind: 'direct' | 'group' = groupId ? 'group' : 'direct'
+    const targetId = kind === 'group' ? groupId : senderAccount
+    const toTarget: ToTarget | undefined =
+      kind === 'group'
+        ? groupId
+          ? { groupId }
+          : undefined
+        : senderAccount
+          ? { accounts: [senderAccount] }
+          : undefined
     const cardMsgId =
       typeof callback.msgid === 'string' && callback.msgid.trim()
         ? callback.msgid.trim()
         : undefined
+    const conversationKey = makeBindingId(kind, targetId || 'unknown')
 
-    const { payload, inputValues } = extractCallbackAction(callback)
-    if (!payload) {
-      return
-    }
-
-    // Verify RBAC for the clicking user before doing anything!
     const settings = await this.configStore.getSettings()
     const decision = this.accessControl.evaluate(
       {
         kind,
-        userAccount,
-        groupId: kind === 'group' ? targetId : undefined,
-        userIsBot: Boolean(body.user_is_bot),
+        userAccount: senderAccount,
+        groupId: kind === 'group' ? groupId : undefined,
         conversationKey
       },
       settings
     )
 
-    if (!decision.allowed) {
-      await this.configStore
-        .appendAuditLog({
-          level: 'warn',
-          category: 'auth',
-          actor: userAccount || body.uid,
-          conversationId: conversationKey,
-          message: `Denied unauthorized interactive card action "${payload.a}"`
-        })
-        .catch(() => {})
-      if (!decision.rateLimited) {
-        const declineKey = makeDeclineRateLimitKey(conversationKey, userAccount || body.uid || 'unknown')
-        if (this.accessControl.shouldSendUnauthorizedDecline(declineKey)) {
-          await this.sendPlainText(toTarget, '您好，您当前暂无权限操作此交互卡片。')
-        }
+    // 1. Private DM Self-Check Card (never wakes any Bot, Admin-only)
+    if (payload.a === 'self_check') {
+      const res = await this.botBridge.handleSelfCheckAction(
+        payload,
+        {
+          account: senderAccount,
+          name: senderName,
+          role: decision.allowed ? decision.role : 'denied'
+        },
+        { toTarget, messageId: cardMsgId }
+      )
+      if (!res.ok) {
+        await this.configStore
+          .appendAuditLog({
+            level: 'warn',
+            category: 'card',
+            actor: senderAccount,
+            message: `Rejected self-check card click: ${res.error ?? 'invalid'}`
+          })
+          .catch(() => {})
       }
       return
     }
 
-    const dynamicSecrets = await this.configStore.getAllDynamicSecrets()
-    const actorLabel = userName && userName !== userAccount ? `${userName} (${userAccount})` : userAccount
-    const binding = await this.configStore.findBindingByTarget(kind, targetId)
-
-    await this.configStore
-      .appendAuditLog({
-        level: 'info',
-        category: 'card',
-        actor: userAccount,
-        conversationId: conversationKey,
-        terminalId: payload.t,
-        workspaceId: payload.ws ?? binding?.workspaceId,
-        message: `Interactive card action: ${payload.a}`
-      })
-      .catch(() => {})
-
-    try {
-      switch (payload.a) {
-        case 'reply': {
-          if (!this.accessControl.canPerform(decision.role, 'reply')) {
-            await this.sendReply(toTarget, '❌ 您没有向终端回复的权限。')
-            return
-          }
-          if (!payload.t || payload.txt === undefined) {
-            await this.sendReply(toTarget, '❌ 卡片动作缺少终端或回复文本参数。')
-            return
-          }
-          await this.orca.host.call('terminal.sendText', {
-            terminalId: payload.t,
-            text: payload.txt,
-            enter: true
-          })
-          if (binding) {
-            await this.configStore.updateBindingActiveTerminal(binding.id, payload.t)
-            if (binding.workspaceId) {
-              await this.registerRun({
-                terminalId: payload.t,
-                workspaceId: binding.workspaceId,
-                bindingId: binding.id,
-                kind,
-                targetId,
-                sourceMessageId: cardMsgId ?? '',
-                senderAccount: userAccount
-              })
-            }
-          }
-          await this.lockCardSafe(
-            toTarget,
-            cardMsgId,
-            '✅ Agent 确认已处理',
-            `已由 ${actorLabel} 发送 "${payload.txt}"`,
-            `Terminal: ${payload.t}`
-          )
-          return
-        }
-
-        case 'reply_input': {
-          if (!this.accessControl.canPerform(decision.role, 'reply')) {
-            await this.sendReply(toTarget, '❌ 您没有向终端回复的权限。')
-            return
-          }
-          const customReply = (
-            inputValues['custom_reply'] ??
-            Object.values(inputValues)[0] ??
-            ''
-          ).trim()
-          if (!customReply) {
-            await this.sendReply(toTarget, '⚠️ 请先在卡片输入框中填写回复内容再点击发送。')
-            return
-          }
-          if (!payload.t) {
-            await this.sendReply(toTarget, '❌ 卡片动作缺少目标终端 ID。')
-            return
-          }
-          await this.orca.host.call('terminal.sendText', {
-            terminalId: payload.t,
-            text: customReply,
-            enter: true
-          })
-          if (binding) {
-            await this.configStore.updateBindingActiveTerminal(binding.id, payload.t)
-            if (binding.workspaceId) {
-              await this.registerRun({
-                terminalId: payload.t,
-                workspaceId: binding.workspaceId,
-                bindingId: binding.id,
-                kind,
-                targetId,
-                sourceMessageId: cardMsgId ?? '',
-                senderAccount: userAccount
-              })
-            }
-          }
-          await this.lockCardSafe(
-            toTarget,
-            cardMsgId,
-            '✅ 自定义回复已发送',
-            `已由 ${actorLabel} 发送自定义回复`,
-            truncateText(redactSecrets(customReply, dynamicSecrets), 200, 'head').text
-          )
-          return
-        }
-
-        case 'read': {
-          if (!this.accessControl.canPerform(decision.role, 'read')) {
-            await this.sendReply(toTarget, '❌ 您没有读取终端输出的权限。')
-            return
-          }
-          if (!payload.t) {
-            await this.sendReply(toTarget, '❌ 卡片动作缺少目标终端 ID。')
-            return
-          }
-          const readRes = await this.orca.host.call('terminal.read', {
-            terminalId: payload.t,
-            maxLines: 80
-          })
-          const cleaned = redactSecrets(stripAnsi(readRes.lines.join('\n')).trim(), dynamicSecrets)
-          const output = cleaned ? `\`\`\`text\n${cleaned}\n\`\`\`` : '_（终端暂无输出内容）_'
-          await this.tuituiManager.sendMarkdownOrAttachment(toTarget, output, {
-            filename: `terminal-${payload.t.slice(0, 8)}.log`
-          })
-          return
-        }
-
-        case 'select_term': {
-          if (!this.accessControl.canPerform(decision.role, 'reply')) {
-            await this.sendReply(toTarget, '❌ 您没有向终端发送消息的权限。')
-            return
-          }
-          this.pruneExpiredPendingMessages()
-          const pending = payload.mid ? this.pendingRouteMessages.get(payload.mid) : undefined
-          if (!pending || !payload.t) {
-            await this.lockCardSafe(
-              toTarget,
-              cardMsgId,
-              '⏱ 终端选择已过期',
-              '待发送消息已过期或已处理，请重新发送消息。'
-            )
-            return
-          }
-          this.pendingRouteMessages.delete(pending.id)
-
-          await this.orca.host.call('terminal.sendText', {
-            terminalId: payload.t,
-            text: pending.textToSend,
-            enter: true
-          })
-          await this.configStore.updateBindingActiveTerminal(pending.bindingId, payload.t)
-          await this.registerRun({
-            terminalId: payload.t,
-            workspaceId: pending.workspaceId,
-            bindingId: pending.bindingId,
-            kind,
-            targetId,
-            sourceMessageId: pending.sourceMessageId ?? cardMsgId ?? '',
-            senderAccount: userAccount
-          })
-          await this.lockCardSafe(
-            toTarget,
-            cardMsgId,
-            '✅ 消息已路由',
-            `已由 ${actorLabel} 发送到终端 ${payload.t}`,
-            pending.preview
-          )
-          return
-        }
-
-        case 'bind_ws': {
-          if (!this.accessControl.canPerform(decision.role, 'admin')) {
-            await this.sendReply(toTarget, '❌ 仅管理员 (Admin) 可点击按钮绑定工作区。')
-            return
-          }
-          if (!payload.ws) {
-            await this.sendReply(toTarget, '❌ 卡片动作缺少工作区 ID。')
-            return
-          }
-          const { workspaces } = await this.orca.host.call('workspace.list', { includeStatus: true })
-          const ws = workspaces.find((w) => w.id === payload.ws)
-          if (!ws) {
-            await this.sendReply(toTarget, `❌ 工作区 \`${payload.ws}\` 已不存在。`)
-            return
-          }
-          const label =
-            kind === 'group'
-              ? (body.group_name ?? binding?.label ?? targetId).trim() || targetId
-              : userName || targetId
-          await this.configStore.upsertBinding({
-            kind,
-            targetId,
-            label,
-            mode: 'workspace',
-            workspaceId: ws.id,
-            workspaceName: ws.name,
-            defaultAgent: binding?.defaultAgent,
-            notifyStates: binding?.notifyStates ?? ['blocked', 'waiting', 'done']
-          })
-          await this.lockCardSafe(
-            toTarget,
-            cardMsgId,
-            '✅ 工作区已绑定',
-            `已由 ${actorLabel} 绑定到 ${ws.name}`,
-            `Workspace ID: ${ws.id}`
-          )
-          await this.onStateChanged?.()
-          return
-        }
-
-        case 'resume_session': {
-          if (!this.accessControl.canPerform(decision.role, 'launch')) {
-            await this.sendReply(toTarget, '❌ 您没有恢复会话的权限。')
-            return
-          }
-          const workspaceId = payload.ws || binding?.workspaceId
-          const agentName = (payload.ag ?? '').trim()
-          const sessionId = (payload.sid ?? '').trim()
-          if (!workspaceId || !sessionId || !isResumableAgent(agentName)) {
-            await this.sendReply(
-              toTarget,
-              '❌ 无法恢复该会话：缺少有效工作区、会话 ID 或不支持该 Agent 恢复。'
-            )
-            return
-          }
-
-          const resumed = await this.orca.host.call('agent.resume', {
-            workspaceId,
-            agent: agentName,
-            sessionId
-          })
-
-          if (binding && binding.workspaceId === workspaceId) {
-            await this.configStore.updateBindingActiveTerminal(binding.id, resumed.terminalId)
-          }
-          await this.registerRun({
-            terminalId: resumed.terminalId,
-            workspaceId,
-            bindingId: binding?.id ?? conversationKey,
-            kind,
-            targetId,
-            sourceMessageId: cardMsgId ?? '',
-            agent: agentName,
-            senderAccount: userAccount
-          })
-
-          const statusLine = resumed.started
-            ? `已由 ${actorLabel} 恢复 ${agentName} 会话`
-            : `会话已在运行中 (${agentName})`
-          await this.lockCardSafe(
-            toTarget,
-            cardMsgId,
-            '✅ 会话已恢复',
-            statusLine,
-            `Terminal: ${resumed.terminalId} · Session: ${sessionId}`
-          )
-          return
-        }
-
-        case 'toggle_auto': {
-          if (!this.accessControl.canPerform(decision.role, 'admin')) {
-            await this.sendReply(toTarget, '❌ 仅管理员 (Admin) 可启停定时任务。')
-            return
-          }
-          if (!payload.aid || typeof payload.en !== 'boolean') {
-            await this.sendReply(toTarget, '❌ 卡片动作缺少定时任务参数。')
-            return
-          }
-          const res = await this.orca.host.call('automation.update', {
-            automationId: payload.aid,
-            enabled: payload.en
-          })
-          if (!res.updated) {
-            await this.sendReply(
-              toTarget,
-              `⚠️ 定时任务状态未变更（原因：${res.reason ?? 'unknown'}）。`
-            )
-            return
-          }
-          const actionLabel = payload.en ? '启用' : '暂停'
-          await this.lockCardSafe(
-            toTarget,
-            cardMsgId,
-            '✅ 定时任务已更新',
-            `已由 ${actorLabel} ${actionLabel}定时任务`,
-            `Automation ID: ${payload.aid}`
-          )
-          return
-        }
-
-        case 'bot_choice': {
-          if (!this.accessControl.canPerform(decision.role, 'reply')) {
-            await this.sendReply(toTarget, '❌ 您没有响应 Bot 决策卡片的权限。')
-            return
-          }
-          const res = await this.botBridge.handleBotCardAction(
-            payload,
-            { account: userAccount, name: userName, role: decision.role },
-            { toTarget, messageId: cardMsgId }
-          )
-          if (!res.ok && res.error) {
-            await this.sendReply(toTarget, `⚠️ ${res.error}`)
-          }
-          return
-        }
-      }
-    } catch (err) {
-      const safeErr = formatError(err, dynamicSecrets)
-      this.orca.log(`[router] Interactive card action "${payload.a}" failed: ${safeErr}`)
+    // Non-owner group members and unauthorized users may NEVER click cards
+    if (!decision.allowed || !this.accessControl.canPerform(decision.role, 'card_action')) {
       await this.configStore
         .appendAuditLog({
-          level: 'error',
-          category: 'card',
-          actor: userAccount,
+          level: 'warn',
+          category: 'auth',
+          actor: senderAccount,
           conversationId: conversationKey,
-          message: `Card action "${payload.a}" failed`,
-          detail: safeErr
+          message: `Denied card action "${payload.a}" for role ${decision.role}`
         })
         .catch(() => {})
-      await this.sendReply(toTarget, `❌ 执行卡片操作失败：${safeErr}`)
+      return
+    }
+
+    // 2. Bind Bot Picker Card (`bind_bot`, Admin-only)
+    if (payload.a === 'bind_bot') {
+      if (!this.accessControl.canPerform(decision.role, 'admin')) {
+        return
+      }
+      const botName = payload.bot?.trim() ?? ''
+      if (!botName || !targetId) return
+      const route = await this.configStore.getBotRouteMeta(botName)
+      if (!route) return
+
+      await this.configStore.upsertBinding({
+        kind,
+        targetId,
+        label: kind === 'group' ? (body.group_name?.trim() || groupId) : senderName || senderAccount,
+        botName: route.name
+      })
+
+      if (toTarget && cardMsgId) {
+        await this.tuituiManager
+          .modifyInteractive(
+            toTarget,
+            cardMsgId,
+            buildLockedCard('🤖 Bot 路由绑定已更新', `✅ 已绑定到 ${route.name}`)
+          )
+          .catch(() => {})
+      }
+      await this.onStateChanged?.()
+      return
+    }
+
+    // 3. Orca Bot Decision Card (`bot_choice`)
+    if (payload.a === 'bot_choice') {
+      await this.botBridge.handleBotCardAction(
+        payload,
+        {
+          account: senderAccount,
+          name: senderName,
+          role: decision.role
+        },
+        { toTarget, messageId: cardMsgId }
+      )
     }
   }
 
@@ -1860,131 +826,58 @@ export class CommandRouter {
   // Helpers
   // ---------------------------------------------------------------------------
 
-  private async registerRun(opts: {
-    terminalId: string
-    workspaceId: string
-    bindingId: string
-    kind: ConversationKind
-    targetId: string
-    sourceMessageId: string
-    agent?: string
-    senderAccount: string
-  }): Promise<void> {
-    if (!this.onRunStarted) return
-    const runCtx: ActiveRunContext = {
-      runId: `run_${crypto.randomUUID().replace(/-/g, '')}`,
-      sessionKey: `${opts.kind}:${opts.targetId}:${opts.terminalId}`,
-      terminalId: opts.terminalId,
-      workspaceId: opts.workspaceId,
-      bindingId: opts.bindingId,
-      conversationKind: opts.kind,
-      targetId: opts.targetId,
-      sourceMessageId: opts.sourceMessageId,
-      ...(opts.agent ? { agent: opts.agent } : {}),
-      senderAccount: opts.senderAccount,
-      startedAt: Date.now(),
-      stepCount: 0
+  private async resolveDefaultBotName(
+    boundBotName: string | undefined,
+    settings: PluginSettings
+  ): Promise<string | null> {
+    if (boundBotName?.trim()) {
+      const route = await this.configStore.getBotRouteMeta(boundBotName)
+      if (route?.enabled) return route.name
     }
-    await this.onRunStarted(runCtx)
+    if (settings.defaultBotName.trim()) {
+      const route = await this.configStore.getBotRouteMeta(settings.defaultBotName)
+      if (route?.enabled) return route.name
+    }
+    const routes = await this.configStore.listBotRoutes()
+    const enabled = routes.filter((r) => r.enabled)
+    return enabled.length === 1 ? enabled[0].name : null
   }
 
-  private async fetchRecentGroupHistorySafe(ctx: MessageContext): Promise<RecentHistoryItem[]> {
-    if (ctx.kind !== 'group' || ctx.settings.recentGroupContextLimit <= 0) {
-      return []
-    }
+  private async fetchRecentGroupHistorySafe(
+    target: ToTarget,
+    limit: number
+  ): Promise<RecentHistoryItem[]> {
     const client = this.tuituiManager.getClient()
     if (!client) return []
     try {
-      const res = await client.im.getHistory(ctx.toTarget, {
-        limit: ctx.settings.recentGroupContextLimit,
-        compactForAgent: true
-      })
-      const msgs = Array.isArray(res.msgs) ? res.msgs : []
-      // Exclude the current inbound message if already present in history
-      return msgs.filter((m) => {
-        if (!ctx.messageId) return true
-        const rec = m as unknown as Record<string, unknown>
-        return rec.msgid !== ctx.messageId
-      })
-    } catch (err) {
-      this.orca.log(
-        `[router] Graceful fallback: failed to fetch recent group history: ${formatError(err, ctx.dynamicSecrets)}`
-      )
+      const res = await client.im.getHistory(target, { limit, compactForAgent: true })
+      const records = (res as { messages?: RecentHistoryItem[]; data?: RecentHistoryItem[] })
+      if (Array.isArray(records.messages)) return records.messages
+      if (Array.isArray(records.data)) return records.data
+      if (Array.isArray(res)) return res as RecentHistoryItem[]
+      return []
+    } catch {
       return []
     }
   }
 
-  private getSdkExtractor(): MessageExtractor | undefined {
-    const client = this.tuituiManager.getClient()
-    if (!client) return undefined
-    return {
-      renderMessageBody: (data) => client.event.renderMessageBody(data),
-      getDetailedMessageMedia: (data) => client.event.getDetailedMessageMedia(data)
-    }
-  }
-
-  private isSelfMessage(body: TuituiEventBody): boolean {
-    return isSelfTuituiEvent(body, this.tuituiManager.getBotProfile())
-  }
-
   private async sendReply(
-    toTarget: ToTarget,
+    target: ToTarget,
     text: string,
     referenceMessageId?: string
   ): Promise<void> {
-    await this.tuituiManager
-      .sendMarkdownOrAttachment(toTarget, text, { referenceMessageId })
-      .catch((err) => {
-        const msg = formatError(err, this.configStore.getCachedDynamicSecrets())
-        this.orca.log(`[router] Failed to send reply: ${msg}`)
-      })
+    await this.tuituiManager.sendMarkdownOrAttachment(target, text, {
+      referenceMessageId
+    })
   }
 
   private async sendPlainText(
-    toTarget: ToTarget,
+    target: ToTarget,
     text: string,
     referenceMessageId?: string
   ): Promise<void> {
     const client = this.tuituiManager.getClient()
     if (!client) return
-    await client.im
-      .sendText({
-        to: toTarget,
-        text,
-        referenceMessageId
-      })
-      .catch(() => {})
-  }
-
-  private async lockCardSafe(
-    toTarget: ToTarget,
-    messageId: string | undefined,
-    title: string,
-    statusText: string,
-    detail?: string
-  ): Promise<void> {
-    if (!messageId) return
-    await this.tuituiManager
-      .modifyInteractive(toTarget, messageId, buildLockedCard(title, statusText, detail))
-      .catch((err) => {
-        const msg = formatError(err, this.configStore.getCachedDynamicSecrets())
-        this.orca.log(`[router] Failed to lock interactive card (${messageId}): ${msg}`)
-      })
-  }
-
-  private pruneExpiredPendingMessages(now = Date.now()): void {
-    for (const [id, msg] of this.pendingRouteMessages.entries()) {
-      if (now >= msg.expiresAt) {
-        this.pendingRouteMessages.delete(id)
-      }
-    }
-    if (this.pendingRouteMessages.size > MAX_PENDING_ROUTE_MESSAGES) {
-      const oldest = Array.from(this.pendingRouteMessages.values())
-        .sort((a, b) => a.createdAt - b.createdAt)
-        .slice(0, this.pendingRouteMessages.size - MAX_PENDING_ROUTE_MESSAGES)
-      for (const item of oldest) {
-        this.pendingRouteMessages.delete(item.id)
-      }
-    }
+    await client.im.sendText({ to: target, text, referenceMessageId }).catch(() => {})
   }
 }

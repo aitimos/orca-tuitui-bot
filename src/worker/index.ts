@@ -2,26 +2,48 @@ import type { ToTarget, TuituiEventBody } from '@qihoo/tuitui-bot-sdk'
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import type {} from '../shared/protocol.js'
 import type {
+  AllowedTargetSummary,
   ConversationBinding,
   DiagnosticsBundle,
+  GroupReplyMode,
   OrcaBotRouteMeta,
   PluginSettings,
   PluginStateSnapshot,
-  SetupChecklistItem,
-  WorkspaceSummary
+  SetupChecklistItem
 } from '../shared/types.js'
-import { AccessControl, PairingManager, parseAccessList } from './access-control.js'
-import { AgentBridge } from './agent-bridge.js'
-import { OrcaBotBridge } from './bot-bridge.js'
+import {
+  AccessControl,
+  effectiveGroupMemberAllowlist,
+  effectiveGroupMemberChatIds,
+  PairingManager,
+  parseAccessList,
+  parseGroupMemberAllowlist,
+  serializeGroupMemberAllowlist
+} from './access-control.js'
+import {
+  buildAppScope,
+  OrcaBotBridge,
+  routeFingerprint,
+  scopedRouteKey
+} from './bot-bridge.js'
 import { CommandRouter } from './command-router.js'
-import { ConfigStore } from './config-store.js'
-import { readSafeLocalFile } from './helpers.js'
+import {
+  appendAllowlistEntry,
+  ConfigStore,
+  removeAllowlistEntry
+} from './config-store.js'
+import {
+  canonicalChannelTargetKey,
+  matchesChannelTarget,
+  readSafeLocalFile
+} from './helpers.js'
 import { TuituiMcpServer } from './mcp-server.js'
 import { isSensitiveLocalPath, maskWebhookUrl, redactSecrets } from './redact.js'
 import { TeamsPostHandler } from './teams-handler.js'
 import { TuituiManager, type TuituiClientFactory } from './tuitui-manager.js'
 
-export const PLUGIN_VERSION = '0.1.0'
+export const PLUGIN_VERSION = '0.2.0'
+const MCP_ACTIVITY_THROTTLE_MS = 60_000
 
 export interface WorkerRuntimeOverrides {
   clientFactory?: TuituiClientFactory
@@ -34,10 +56,6 @@ export interface WorkerRuntimeOverrides {
   autoConnect?: boolean
   /** Override webhook retry delays (useful in tests). */
   webhookRetryDelaysMs?: readonly number[]
-  /** Override AgentBridge dedupe window (useful in tests). */
-  dedupeWindowMs?: number
-  /** Override clock for deterministic testing. */
-  now?: () => number
 }
 
 export interface WorkerRuntime {
@@ -46,7 +64,6 @@ export interface WorkerRuntime {
   readonly pairingManager: PairingManager
   readonly tuituiManager: TuituiManager
   readonly botBridge: OrcaBotBridge
-  readonly agentBridge: AgentBridge
   readonly teamsHandler: TeamsPostHandler
   readonly commandRouter: CommandRouter
   readonly mcpServer: TuituiMcpServer
@@ -81,140 +98,225 @@ function toJsonError(code: string, message: string): Error & { code: string } {
   return err
 }
 
+function isValidHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw.trim())
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
+function buildAllowedTargetsSummary(
+  settings: PluginSettings,
+  bindings: readonly ConversationBinding[]
+): AllowedTargetSummary[] {
+  const allowedGroups = parseAccessList(settings.allowedGroups)
+  const allowedChannels = parseAccessList(settings.allowedTeamsChannels)
+  const wholeSet = new Set(effectiveGroupMemberChatIds(settings))
+  const memberMap = effectiveGroupMemberAllowlist(settings)
+
+  const nameByGroup = new Map<string, string>()
+  const nameByChannel = new Map<string, string>()
+  for (const b of bindings) {
+    if (b.kind === 'group') {
+      nameByGroup.set(b.targetId, b.label)
+    } else if (b.kind === 'channel') {
+      nameByChannel.set(canonicalChannelTargetKey(b.targetId, b.teamId), b.label)
+      nameByChannel.set(b.targetId, b.label)
+    }
+  }
+
+  const summaries: AllowedTargetSummary[] = []
+
+  for (const groupId of allowedGroups) {
+    const allowAllMembers = wholeSet.has(groupId)
+    const members = memberMap[groupId] ?? []
+    summaries.push({
+      id: groupId,
+      kind: 'group',
+      targetId: groupId,
+      name: nameByGroup.get(groupId),
+      allowAllMembers,
+      allowedMemberCount: members.length,
+      allowedMembers: members
+    })
+  }
+
+  for (const entry of allowedChannels) {
+    const colonIdx = entry.indexOf(':')
+    const teamId = colonIdx > 0 ? entry.slice(0, colonIdx).trim() : undefined
+    const channelId = colonIdx > 0 ? entry.slice(colonIdx + 1).trim() : entry.trim()
+    const allowAllMembers = Array.from(wholeSet).some((item) =>
+      matchesChannelTarget(item, channelId, teamId)
+    )
+    const matchedMembers = new Set<string>()
+    for (const [k, list] of Object.entries(memberMap)) {
+      if (matchesChannelTarget(k, channelId, teamId)) {
+        for (const a of list) matchedMembers.add(a)
+      }
+    }
+    const members = Array.from(matchedMembers)
+    summaries.push({
+      id: entry,
+      kind: 'channel',
+      targetId: channelId,
+      ...(teamId ? { teamId } : {}),
+      name: nameByChannel.get(entry) ?? nameByChannel.get(channelId),
+      allowAllMembers,
+      allowedMemberCount: members.length,
+      allowedMembers: members
+    })
+  }
+
+  return summaries
+}
+
 function buildSetupChecklist(opts: {
   settings: PluginSettings
   hasAppSecret: boolean
   connectionStatus: PluginStateSnapshot['connectionStatus']
   lastError?: string
   adminCount: number
-  bindingCount: number
+  botRoutes: readonly OrcaBotRouteMeta[]
   mcpRunning: boolean
+  mcpLastSeenAt?: number
   mcpLastError?: string
 }): SetupChecklistItem[] {
   const items: SetupChecklistItem[] = []
 
+  // 1. Credentials
   const hasAppId = opts.settings.appId.trim().length > 0
   if (hasAppId && opts.hasAppSecret) {
     items.push({
       id: 'credentials',
-      title: '配置机器人 AppID 与加密 AppSecret',
+      title: '1. 配置推推机器人 AppID 与加密 AppSecret',
       status: 'done',
       detail: 'AppID 与加密存储的 AppSecret 均已就绪。'
     })
   } else {
     items.push({
       id: 'credentials',
-      title: '配置机器人 AppID 与加密 AppSecret',
+      title: '1. 配置推推机器人 AppID 与加密 AppSecret',
       status: 'pending',
-      detail: !hasAppId && !opts.hasAppSecret
-        ? '请在“凭据与安全”标签页填写 AppID 和 AppSecret。'
-        : !hasAppId
-          ? '尚未填写 AppID。'
-          : '尚未保存加密 AppSecret。'
+      detail:
+        !hasAppId && !opts.hasAppSecret
+          ? '请在“凭据与安全”标签页填写 AppID 与 AppSecret。'
+          : !hasAppId
+            ? '尚未填写 AppID。'
+            : '尚未保存加密 AppSecret。'
     })
   }
 
+  // 2. WebSocket connection
   if (opts.connectionStatus === 'connected') {
     items.push({
       id: 'connection',
-      title: '连接推推 WebSocket 事件流',
+      title: '2. 建立推推 WebSocket 长连接',
       status: 'done',
-      detail: '已在线并监听单聊、群聊、交互卡片和 Teams 帖子事件。'
+      detail: '已在线并实时监听私聊、群聊、交互卡片和 Teams 频道事件。'
     })
   } else if (opts.connectionStatus === 'error') {
     items.push({
       id: 'connection',
-      title: '连接推推 WebSocket 事件流',
+      title: '2. 建立推推 WebSocket 长连接',
       status: 'error',
       detail: opts.lastError || '连接失败，请检查凭据与网络配置。'
     })
   } else if (opts.connectionStatus === 'connecting' || opts.connectionStatus === 'reconnecting') {
     items.push({
       id: 'connection',
-      title: '连接推推 WebSocket 事件流',
+      title: '2. 建立推推 WebSocket 长连接',
       status: 'warning',
       detail: '正在建立与推推的长连接...'
     })
   } else {
     items.push({
       id: 'connection',
-      title: '连接推推 WebSocket 事件流',
+      title: '2. 建立推推 WebSocket 长连接',
       status: 'pending',
-      detail: '当前未连接，点击“连接”或启用自动连接。'
+      detail: '当前离线，点击顶部“连接”按钮或启用自动连接。'
     })
   }
 
+  // 3. Admin pairing
   if (opts.adminCount > 0) {
     items.push({
       id: 'admin',
-      title: '配置管理员权限 (/pair)',
+      title: '3. 完成管理员认主 (/pair)',
       status: 'done',
-      detail: `已配置 ${opts.adminCount} 位管理员账号（访问模式：${opts.settings.accessMode}）。`
+      detail: `已配置 ${opts.adminCount} 位管理员（访问模式：${opts.settings.accessMode}，群聊回复：${opts.settings.groupReplyMode}）。`
     })
   } else if (opts.settings.accessMode === 'open') {
     items.push({
       id: 'admin',
-      title: '配置管理员权限 (/pair)',
+      title: '3. 完成管理员认主 (/pair)',
       status: 'warning',
-      detail: '当前处于开放模式 (open) 且尚未设置管理员，建议通过 /pair 认领管理员。'
+      detail: '当前处于开放模式且未设置管理员，建议通过 /pair 认领管理员。'
     })
   } else {
     items.push({
       id: 'admin',
-      title: '配置管理员权限 (/pair)',
+      title: '3. 完成管理员认主 (/pair)',
       status: 'pending',
-      detail: '尚未配置管理员账号，请在“凭据与安全”生成 6 位认主码并私聊机器人。'
+      detail: '尚未配置管理员账号，请生成 6 位配对码并私聊机器人发送 /pair <码>。'
     })
   }
 
-  const hasFallback =
-    opts.settings.defaultTargetType !== 'none' && opts.settings.defaultTargetId.trim().length > 0
-  if (opts.bindingCount > 0 || hasFallback) {
-    items.push({
-      id: 'bindings',
-      title: '绑定推推会话与 Orca 工作区 / Bot',
-      status: 'done',
-      detail:
-        opts.bindingCount > 0
-          ? `已配置 ${opts.bindingCount} 条会话绑定。`
-          : `已配置默认回退通知目标 (${opts.settings.defaultTargetType})。`
-    })
-  } else {
-    items.push({
-      id: 'bindings',
-      title: '绑定推推会话与 Orca 工作区 / Bot',
-      status: 'pending',
-      detail: '在“绑定与路由”中添加私聊/群聊/频道绑定，或在推推中发送 /bind。'
-    })
-  }
-
+  // 4. Local MCP Server & Orca Bot tool connection
   if (!opts.settings.enableMcpServer) {
     items.push({
       id: 'mcp',
-      title: '内置本地 MCP 服务',
+      title: '4. 为 Orca Bot 挂载本地 MCP 回传工具',
+      status: 'warning',
+      detail: '内置 MCP 服务已禁用，Orca Bot 无法调用 tuitui_bridge_* 回传结果。'
+    })
+  } else if (opts.mcpRunning && opts.mcpLastSeenAt) {
+    items.push({
+      id: 'mcp',
+      title: '4. 为 Orca Bot 挂载本地 MCP 回传工具',
       status: 'done',
-      detail: '已在设置中禁用内置本地 MCP 服务。'
+      detail: `本地 MCP 在 127.0.0.1:${opts.settings.mcpPort} 运行中，已收到 Bot 工具调用。`
     })
   } else if (opts.mcpRunning) {
     items.push({
       id: 'mcp',
-      title: '内置本地 MCP 服务',
-      status: 'done',
-      detail: `已在 127.0.0.1:${opts.settings.mcpPort} 监听 /mcp 端点。`
-    })
-  } else if (opts.mcpLastError) {
-    items.push({
-      id: 'mcp',
-      title: '内置本地 MCP 服务',
-      status: 'error',
-      detail: opts.mcpLastError
+      title: '4. 为 Orca Bot 挂载本地 MCP 回传工具',
+      status: 'warning',
+      detail: `MCP 服务已在 127.0.0.1:${opts.settings.mcpPort} 就绪，请复制下方 orca bot tools add 命令挂载给 Bot。`
     })
   } else {
     items.push({
       id: 'mcp',
-      title: '内置本地 MCP 服务',
+      title: '4. 为 Orca Bot 挂载本地 MCP 回传工具',
+      status: opts.mcpLastError ? 'error' : 'pending',
+      detail: opts.mcpLastError || '本地 MCP 服务尚未运行。'
+    })
+  }
+
+  // 5. Orca Bot Route & Round-Trip Verification
+  const enabledRoutes = opts.botRoutes.filter((r) => r.enabled)
+  const verifiedRoutes = enabledRoutes.filter((r) => Boolean(r.verifiedAt))
+  if (verifiedRoutes.length > 0) {
+    items.push({
+      id: 'bot-route',
+      title: '5. 配置 Orca Bot Webhook 路由并完成往返验证',
+      status: 'done',
+      detail: `已验证 ${verifiedRoutes.length} / ${enabledRoutes.length} 条启用中的 Bot 路由。`
+    })
+  } else if (enabledRoutes.length > 0) {
+    items.push({
+      id: 'bot-route',
+      title: '5. 配置 Orca Bot Webhook 路由并完成往返验证',
       status: 'pending',
-      detail: '本地 MCP 服务尚未运行。'
+      detail: `已配置 ${enabledRoutes.length} 条 Bot 路由（尚未往返验证），在推推私聊机器人发一句“测试”完成验证。`
+    })
+  } else {
+    items.push({
+      id: 'bot-route',
+      title: '5. 配置 Orca Bot Webhook 路由并完成往返验证',
+      status: 'pending',
+      detail: '复制下方 orca automations create 命令创建 Webhook 自动化，并在“Bot 路由与绑定”中保存 URL。'
     })
   }
 
@@ -267,24 +369,22 @@ export async function createWorkerRuntime(
     onEvent: handleTuituiEvent
   })
 
+  let broadcastStateRef: () => Promise<PluginStateSnapshot> = async () => buildStateSnapshot()
+
   const botBridge = new OrcaBotBridge({
     configStore,
+    accessControl,
     tuituiManager,
     orca,
     fetchImpl: overrides?.fetchImpl,
-    retryDelaysMs: overrides?.webhookRetryDelaysMs
-  })
-
-  let broadcastStateRef: () => Promise<PluginStateSnapshot> = async () => buildStateSnapshot()
-
-  const agentBridge = new AgentBridge({
-    orca,
-    configStore,
-    tuituiManager,
-    dedupeWindowMs: overrides?.dedupeWindowMs,
-    now: overrides?.now,
-    onFocusedWorkspaceChanged: () => {
-      void broadcastStateRef().catch(() => {})
+    retryDelaysMs: overrides?.webhookRetryDelaysMs,
+    onPendingCountChange: (count) => {
+      tuituiManager.setPendingCount(count)
+    },
+    onStateChanged: () => {
+      if (!disposed) {
+        void broadcastStateRef().catch(() => {})
+      }
     }
   })
 
@@ -294,8 +394,10 @@ export async function createWorkerRuntime(
     accessControl,
     tuituiManager,
     botBridge,
-    onRunStarted: (ctx) => {
-      agentBridge.registerRun(ctx)
+    onStateChanged: () => {
+      if (!disposed) {
+        void broadcastStateRef().catch(() => {})
+      }
     }
   })
 
@@ -306,11 +408,10 @@ export async function createWorkerRuntime(
     pairingManager,
     tuituiManager,
     botBridge,
-    onRunStarted: (ctx) => {
-      agentBridge.registerRun(ctx)
-    },
     onStateChanged: () => {
-      void broadcastStateRef().catch(() => {})
+      if (!disposed) {
+        void broadcastStateRef().catch(() => {})
+      }
     }
   })
 
@@ -329,7 +430,7 @@ export async function createWorkerRuntime(
       configStore.listBindings()
     ])
 
-    // 1. Check existing conversation bindings
+    // 1. Check existing conversation bindings (never includes unlisted `unl_` targets)
     for (const b of bindings) {
       if (kind === 'account' && b.kind === 'direct') {
         if (b.targetId.toLowerCase() === cleanTarget.toLowerCase()) return true
@@ -347,31 +448,16 @@ export async function createWorkerRuntime(
       }
     }
 
-    // 2. Check configured allowlists and fallback target
+    // 2. Check configured allowlists
     if (kind === 'account') {
       const admins = parseAccessList(settings.adminAccounts).map((a) => a.toLowerCase())
       const allowed = parseAccessList(settings.allowedAccounts).map((a) => a.toLowerCase())
       const lower = cleanTarget.toLowerCase()
-      if (admins.includes(lower) || allowed.includes(lower)) return true
-      if (
-        settings.defaultTargetType === 'account' &&
-        settings.defaultTargetId.trim().toLowerCase() === lower
-      ) {
-        return true
-      }
-      return false
+      return admins.includes(lower) || allowed.includes(lower)
     }
 
     if (kind === 'group') {
-      const groups = parseAccessList(settings.allowedGroups)
-      if (groups.includes(cleanTarget)) return true
-      if (
-        settings.defaultTargetType === 'group' &&
-        settings.defaultTargetId.trim() === cleanTarget
-      ) {
-        return true
-      }
-      return false
+      return parseAccessList(settings.allowedGroups).includes(cleanTarget)
     }
 
     const channels = parseAccessList(settings.allowedTeamsChannels)
@@ -379,10 +465,7 @@ export async function createWorkerRuntime(
       return channels.some((entry) => entry.startsWith(`${cleanTarget}:`))
     }
 
-    // kind === 'channel'
-    if (channels.includes(cleanTarget)) return true
-    if (cleanTeam && channels.includes(`${cleanTeam}:${cleanTarget}`)) return true
-    return false
+    return channels.some((entry) => matchesChannelTarget(entry, cleanTarget, cleanTeam))
   }
 
   const requireConnectedClient = () => {
@@ -393,6 +476,19 @@ export async function createWorkerRuntime(
     return client
   }
 
+  let lastMcpActivityRecordedAt = 0
+  const recordMcpActivity = () => {
+    const now = Date.now()
+    if (now - lastMcpActivityRecordedAt < MCP_ACTIVITY_THROTTLE_MS) return
+    lastMcpActivityRecordedAt = now
+    void configStore
+      .updateSetupMeta({ mcpLastSeenAt: now })
+      .then(() => {
+        if (!disposed) void broadcastStateRef().catch(() => {})
+      })
+      .catch(() => {})
+  }
+
   const mcpServer = new TuituiMcpServer({
     isConnected: () =>
       tuituiManager.getStatus() === 'connected' && tuituiManager.getClient() !== null,
@@ -400,6 +496,7 @@ export async function createWorkerRuntime(
     listBindings: () => configStore.listBindings(),
     isTargetAllowed: isTargetAllowedForMcp,
     isSensitivePath: (filePath) => isSensitiveLocalPath(filePath),
+    onActivity: recordMcpActivity,
     onAudit: async (summary, detail, level = 'info') => {
       await configStore.appendAuditLog({
         level,
@@ -475,21 +572,63 @@ export async function createWorkerRuntime(
   // State Snapshot & Diagnostics Builders
   // ---------------------------------------------------------------------------
 
+  const enrichBotRoutes = async (
+    routes: readonly OrcaBotRouteMeta[],
+    settings: PluginSettings
+  ): Promise<OrcaBotRouteMeta[]> => {
+    const appScope = buildAppScope(settings.apiBaseUrl, settings.appId)
+    const verifications = await configStore.listRouteVerifications()
+    const verifiedMap = new Map(verifications.map((v) => [v.key, v.verifiedAt]))
+    const defaultLower = settings.defaultBotName.trim().toLowerCase()
+
+    return Promise.all(
+      routes.map(async (route) => {
+        const url = await configStore.getBotWebhookUrl(route.name).catch(() => null)
+        const webhookConfigured = Boolean(url && url.trim())
+        const webhookInvalid = webhookConfigured ? !isValidHttpUrl(url!) : false
+        let verifiedAt: string | undefined
+        if (webhookConfigured && !webhookInvalid) {
+          const rev = routeFingerprint(route.name, new URL(url!).toString())
+          verifiedAt = verifiedMap.get(scopedRouteKey(appScope, rev))
+        }
+        return {
+          ...route,
+          isDefault: Boolean(defaultLower && route.name.toLowerCase() === defaultLower),
+          webhookConfigured,
+          webhookInvalid,
+          ...(verifiedAt ? { verifiedAt } : {})
+        }
+      })
+    )
+  }
+
   const buildStateSnapshot = async (): Promise<PluginStateSnapshot> => {
-    const [settings, hasAppSecret, bindings, botRoutes, auditLogs] = await Promise.all([
+    const [
+      settings,
+      hasAppSecret,
+      bindings,
+      rawRoutes,
+      auditLogs,
+      discoveredTargets,
+      setupMeta
+    ] = await Promise.all([
       configStore.getSettings(),
       configStore.hasAppSecret(),
       configStore.listBindings(),
       configStore.listBotRoutes(),
-      configStore.listAuditLogs()
+      configStore.listAuditLogs(),
+      configStore.listDiscoveredTargets(),
+      configStore.getSetupMeta()
     ])
 
+    const botRoutes = await enrichBotRoutes(rawRoutes, settings)
     const adminAccountsResolved = parseAccessList(settings.adminAccounts)
     const connectionStatus = tuituiManager.getStatus()
     const lastError = tuituiManager.getLastError()
     const connectedAt = tuituiManager.getConnectedAt()
     const mcpStatus = mcpServer.getStatus()
     const shortcutSync = tuituiManager.getShortcutSyncStatus()
+    const selfCheck = botBridge.getSelfCheckSnapshot()
 
     const checklist = buildSetupChecklist({
       settings,
@@ -497,12 +636,12 @@ export async function createWorkerRuntime(
       connectionStatus,
       lastError,
       adminCount: adminAccountsResolved.length,
-      bindingCount: bindings.length,
+      botRoutes,
       mcpRunning: mcpStatus.running,
+      mcpLastSeenAt: setupMeta.mcpLastSeenAt,
       mcpLastError: mcpStatus.lastError
     })
 
-    // Present newest audit logs first for the UI table
     const orderedLogs = [...auditLogs].sort((a, b) => b.timestamp - a.timestamp)
 
     return {
@@ -516,11 +655,17 @@ export async function createWorkerRuntime(
       pairing: pairingManager.getState(),
       bindings,
       botRoutes,
+      pendingBridgeCount: botBridge.getPendingCount(),
+      ...(selfCheck ? { selfCheck } : {}),
+      ...(setupMeta.mcpLastSeenAt !== undefined ? { mcpLastSeenAt: setupMeta.mcpLastSeenAt } : {}),
+      discoveredTargets,
+      allowedTargets: buildAllowedTargetsSummary(settings, bindings),
+      groupMemberChatIdsResolved: effectiveGroupMemberChatIds(settings),
+      groupMemberAllowlistResolved: effectiveGroupMemberAllowlist(settings),
       mcpServer: mcpStatus,
       shortcutSync,
       checklist,
-      auditLogs: orderedLogs,
-      focusedWorkspace: agentBridge.getFocusedWorkspace()
+      auditLogs: orderedLogs
     }
   }
 
@@ -530,7 +675,7 @@ export async function createWorkerRuntime(
       try {
         orca.panels.post('tuitui.stateChanged', snapshot)
       } catch {
-        // Ignore if no panels are open or host rejects broadcast
+        // Ignore if no panels are open
       }
     }
     return snapshot
@@ -539,45 +684,24 @@ export async function createWorkerRuntime(
   broadcastStateRef = broadcastState
 
   const buildDiagnostics = async (): Promise<DiagnosticsBundle> => {
-    return configStore.buildDiagnosticsBundle({
+    const bundle = await configStore.buildDiagnosticsBundle({
       pluginVersion: PLUGIN_VERSION,
       connectionStatus: tuituiManager.getStatus(),
       botProfile: tuituiManager.getBotProfile(),
       mcpServer: mcpServer.getStatus(),
       shortcutSync: tuituiManager.getShortcutSyncStatus()
     })
+    const settings = await configStore.getSettings()
+    const enrichedRoutes = await enrichBotRoutes(await configStore.listBotRoutes(), settings)
+    bundle.botRoutesSummary = enrichedRoutes.map((r) => ({
+      name: r.name,
+      enabled: r.enabled,
+      webhookPreview: r.webhookPreview,
+      verified: Boolean(r.verifiedAt)
+    }))
+    return bundle
   }
 
-  const listWorkspaces = async (): Promise<WorkspaceSummary[]> => {
-    if (!orca.host.has('workspace.list')) {
-      return []
-    }
-    try {
-      const res = await orca.host.call('workspace.list', { includeStatus: true })
-      return (res?.workspaces ?? []).map((ws) => ({
-        id: ws.id,
-        name: ws.name,
-        kind: ws.kind,
-        project: ws.project,
-        projectId: ws.projectId,
-        branch: ws.branch,
-        hostId: ws.hostId,
-        statusState: ws.status?.state,
-        terminalCount: ws.status?.terminalCount,
-        unread: ws.status?.unread,
-        lastActivityAt: ws.status?.lastActivityAt
-      }))
-    } catch (err) {
-      const msg = redactSecrets(
-        err instanceof Error ? err.message : String(err),
-        configStore.getCachedDynamicSecrets()
-      )
-      orca.log(`[worker] workspace.list unavailable: ${msg}`)
-      return []
-    }
-  }
-
-  // Forward audit logs and connection status changes to open panels
   cleanupCallbacks.push(
     configStore.onAuditLog((entry) => {
       if (disposed) return
@@ -597,7 +721,7 @@ export async function createWorkerRuntime(
   )
 
   // ---------------------------------------------------------------------------
-  // Register All 7 Commands (orca-plugin.json)
+  // Register All 6 Global Commands (orca-plugin.json)
   // ---------------------------------------------------------------------------
 
   disposables.push(
@@ -656,15 +780,6 @@ export async function createWorkerRuntime(
   )
 
   disposables.push(
-    orca.commands.register('tuitui.pushSummary', async () => {
-      const res = await agentBridge.pushFocusedWorkspaceSummary()
-      return res.ok
-        ? `Pushed workspace summary to ${res.sentTo} target(s).`
-        : `Failed to push summary: ${res.error ?? 'unknown error'}`
-    })
-  )
-
-  disposables.push(
     orca.commands.register('tuitui.exportDiagnostics', async () => {
       const bundle = await buildDiagnostics()
       return JSON.stringify(bundle, null, 2)
@@ -672,59 +787,7 @@ export async function createWorkerRuntime(
   )
 
   // ---------------------------------------------------------------------------
-  // Register All 4 Events (orca-plugin.json)
-  // ---------------------------------------------------------------------------
-
-  disposables.push(
-    orca.events.on('agent.status.changed', async (payload) => {
-      await agentBridge.onAgentStatusChanged(payload)
-    })
-  )
-
-  disposables.push(
-    orca.events.on('workspace.created', async (payload) => {
-      await agentBridge.onWorkspaceCreated(payload)
-    })
-  )
-
-  disposables.push(
-    orca.events.on('workspace.removed', async (payload) => {
-      await agentBridge.onWorkspaceRemoved(payload)
-    })
-  )
-
-  disposables.push(
-    orca.events.on('workspace.changed', async (payload) => {
-      await agentBridge.onWorkspaceChanged(payload)
-    })
-  )
-
-  // ---------------------------------------------------------------------------
-  // Register All 3 Non-Blocking Hooks (orca-plugin.json)
-  // ---------------------------------------------------------------------------
-
-  disposables.push(
-    orca.hooks.on('agent.prompt.before', (event, next) => {
-      agentBridge.onAgentPromptBefore(event)
-      return next()
-    })
-  )
-
-  disposables.push(
-    orca.hooks.on('agent.tool.before', (event, next) => {
-      agentBridge.onAgentToolBefore(event)
-      return next()
-    })
-  )
-
-  disposables.push(
-    orca.hooks.on('agent.tool.after', (event) => {
-      agentBridge.onAgentToolAfter(event)
-    })
-  )
-
-  // ---------------------------------------------------------------------------
-  // Register All 17 Panel RPC Handlers (src/shared/protocol.ts)
+  // Register All 22 Panel RPC Handlers (src/shared/protocol.ts)
   // ---------------------------------------------------------------------------
 
   disposables.push(
@@ -752,6 +815,7 @@ export async function createWorkerRuntime(
       await configStore.updateSettings(patch)
       if (prevSettings.appId !== appId) {
         tuituiManager.resetBotProfile()
+        await botBridge.closeRevokedScopedRequests()
       }
       if (input.appSecret && input.appSecret.trim()) {
         await configStore.setAppSecret(input.appSecret.trim())
@@ -826,8 +890,166 @@ export async function createWorkerRuntime(
   )
 
   disposables.push(
-    orca.panels.handle('tuitui.listWorkspaces', async () => {
-      return listWorkspaces()
+    orca.panels.handle('tuitui.probeDm', async (input) => {
+      const res = await botBridge.sendSelfCheck(input?.adminAccount)
+      await broadcastState()
+      return res
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('tuitui.allowDiscoveredTarget', async (input) => {
+      const id = input?.id?.trim() ?? ''
+      if (!id) {
+        throw toJsonError('invalid_params', 'Discovered target id is required.')
+      }
+      const discovered = await configStore.listDiscoveredTargets()
+      const item = discovered.find((d) => d.id === id)
+      if (!item) {
+        throw toJsonError('not_found', 'Discovered target not found.')
+      }
+
+      const settings = await configStore.getSettings()
+      if (item.kind === 'group') {
+        const nextGroups = appendAllowlistEntry(settings.allowedGroups, item.targetId)
+        await configStore.updateSettings({ allowedGroups: nextGroups })
+      } else {
+        const canonical = canonicalChannelTargetKey(item.targetId, item.teamId)
+        const nextChannels = appendAllowlistEntry(settings.allowedTeamsChannels, canonical)
+        await configStore.updateSettings({ allowedTeamsChannels: nextChannels })
+      }
+
+      await configStore.removeDiscoveredTarget(item.id)
+      const nextSettings = await configStore.getSettings()
+      accessControl.updateSettings(nextSettings)
+
+      await configStore.appendAuditLog({
+        level: 'info',
+        category: 'auth',
+        message: `Added discovered ${item.kind} to allowlist`
+      })
+      return broadcastState()
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('tuitui.dismissDiscoveredTarget', async (input) => {
+      const id = input?.id?.trim() ?? ''
+      if (!id) {
+        throw toJsonError('invalid_params', 'Discovered target id is required.')
+      }
+      await configStore.removeDiscoveredTarget(id)
+      return broadcastState()
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('tuitui.setGroupReplyMode', async (input) => {
+      const mode: GroupReplyMode = input?.mode === 'owner-dm' ? 'owner-dm' : 'in-place'
+      const nextSettings = await configStore.updateSettings({ groupReplyMode: mode })
+      accessControl.updateSettings(nextSettings)
+      await botBridge.closeRevokedScopedRequests()
+      await configStore.appendAuditLog({
+        level: 'info',
+        category: 'auth',
+        message: `Updated groupReplyMode to ${mode}`
+      })
+      return broadcastState()
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('tuitui.setGroupMemberAccess', async (input) => {
+      const targetId = input?.targetId?.trim() ?? ''
+      if (!targetId) {
+        throw toJsonError('invalid_params', 'targetId is required.')
+      }
+      const settings = await configStore.getSettings()
+      const allowlisted =
+        parseAccessList(settings.allowedGroups).includes(targetId) ||
+        parseAccessList(settings.allowedTeamsChannels).includes(targetId)
+      if (!allowlisted && input.enabled) {
+        throw toJsonError(
+          'forbidden',
+          'Only allowlisted groups or Teams channels can enable group member access.'
+        )
+      }
+
+      const nextWhole = input.enabled
+        ? appendAllowlistEntry(settings.groupMemberChatIds, targetId)
+        : removeAllowlistEntry(settings.groupMemberChatIds, targetId)
+      const nextSettings = await configStore.updateSettings({ groupMemberChatIds: nextWhole })
+      accessControl.updateSettings(nextSettings)
+      await botBridge.closeRevokedScopedRequests()
+      await configStore.appendAuditLog({
+        level: 'info',
+        category: 'auth',
+        message: `${input.enabled ? 'Enabled' : 'Disabled'} whole-target group member read-only access`
+      })
+      return broadcastState()
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('tuitui.setGroupMemberAllowlist', async (input) => {
+      const targetId = input?.targetId?.trim() ?? ''
+      if (!targetId) {
+        throw toJsonError('invalid_params', 'targetId is required.')
+      }
+      const settings = await configStore.getSettings()
+      const allowlisted =
+        parseAccessList(settings.allowedGroups).includes(targetId) ||
+        parseAccessList(settings.allowedTeamsChannels).includes(targetId)
+      if (!allowlisted) {
+        throw toJsonError(
+          'forbidden',
+          'Only allowlisted groups or Teams channels can configure a member allowlist.'
+        )
+      }
+
+      const cleanedAccounts = Array.isArray(input.accounts)
+        ? parseAccessList(input.accounts.join('\n'))
+        : []
+
+      // Fail-closed ordering: remove target from whole-group opt-in FIRST before narrowing
+      const nextWhole = removeAllowlistEntry(settings.groupMemberChatIds, targetId)
+      await configStore.updateSettings({ groupMemberChatIds: nextWhole })
+
+      const map = parseGroupMemberAllowlist(settings.groupMemberAllowlist)
+      if (cleanedAccounts.length > 0) {
+        map[targetId] = cleanedAccounts
+      } else {
+        delete map[targetId]
+      }
+      const nextAllowlist = serializeGroupMemberAllowlist(map)
+      const nextSettings = await configStore.updateSettings({
+        groupMemberAllowlist: nextAllowlist
+      })
+      accessControl.updateSettings(nextSettings)
+      await botBridge.closeRevokedScopedRequests()
+      await configStore.appendAuditLog({
+        level: 'info',
+        category: 'auth',
+        message: `Updated per-member read-only allowlist (${cleanedAccounts.length} member(s))`
+      })
+      return broadcastState()
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('tuitui.setOwnerUnlistedGroupAccess', async (input) => {
+      const enabled = Boolean(input?.enabled)
+      const nextSettings = await configStore.updateSettings({
+        allowOwnerInUnlistedGroups: enabled
+      })
+      accessControl.updateSettings(nextSettings)
+      await botBridge.closeRevokedScopedRequests()
+      await configStore.appendAuditLog({
+        level: 'info',
+        category: 'auth',
+        message: `${enabled ? 'Enabled' : 'Disabled'} Owner one-off @bot in unlisted groups/channels`
+      })
+      return broadcastState()
     })
   )
 
@@ -836,13 +1058,15 @@ export async function createWorkerRuntime(
       if (!input || !input.targetId?.trim()) {
         throw toJsonError('invalid_params', 'targetId is required for a conversation binding.')
       }
+      if (!input.botName?.trim()) {
+        throw toJsonError('invalid_params', 'botName is required for a conversation binding.')
+      }
       const bindings: ConversationBinding[] = await configStore.upsertBinding(input)
       await configStore.appendAuditLog({
         level: 'info',
         category: 'system',
         conversationId: input.id ?? `${input.kind}:${input.targetId.trim()}`,
-        workspaceId: input.workspaceId,
-        message: `Saved ${input.kind} binding (${input.mode})`
+        message: `Saved ${input.kind} binding -> Bot "${input.botName.trim()}"`
       })
       await broadcastState()
       return bindings
@@ -860,7 +1084,7 @@ export async function createWorkerRuntime(
         level: 'info',
         category: 'system',
         conversationId: id,
-        message: `Removed conversation binding ${id}`
+        message: `Removed conversation binding`
       })
       await broadcastState()
       return bindings
@@ -901,13 +1125,18 @@ export async function createWorkerRuntime(
         webhookPreview: webhookPreview || '****'
       })
 
+      const curSettings = await configStore.getSettings()
+      if (input.setDefault || (!curSettings.defaultBotName && routes.length === 1)) {
+        await configStore.updateSettings({ defaultBotName: name })
+      }
+
       await configStore.appendAuditLog({
         level: 'info',
         category: 'bot-bridge',
         message: `${existing ? 'Updated' : 'Created'} Orca Bot route "${name}"`
       })
-      await broadcastState()
-      return routes
+      const snapshot = await broadcastState()
+      return snapshot.botRoutes
     })
   )
 
@@ -918,20 +1147,20 @@ export async function createWorkerRuntime(
         throw toJsonError('invalid_params', 'Bot route name is required.')
       }
       await configStore.deleteBotWebhookUrl(name).catch(() => {})
-      const routes = await configStore.removeBotRouteMeta(name)
+      await configStore.removeBotRouteMeta(name)
+
+      const curSettings = await configStore.getSettings()
+      if (curSettings.defaultBotName.toLowerCase() === name.toLowerCase()) {
+        await configStore.updateSettings({ defaultBotName: '' })
+      }
+
       await configStore.appendAuditLog({
         level: 'info',
         category: 'bot-bridge',
         message: `Removed Orca Bot route "${name}"`
       })
-      await broadcastState()
-      return routes
-    })
-  )
-
-  disposables.push(
-    orca.panels.handle('tuitui.pushCurrentSummary', async () => {
-      return agentBridge.pushFocusedWorkspaceSummary()
+      const snapshot = await broadcastState()
+      return snapshot.botRoutes
     })
   )
 
@@ -953,7 +1182,7 @@ export async function createWorkerRuntime(
         await configStore.appendAuditLog({
           level: 'info',
           category: 'connection',
-          message: `Sent test message to ${input.targetType}:${targetId}`
+          message: `Sent test message (${input.targetType})`
         })
         return { ok: true }
       } catch (err) {
@@ -1016,7 +1245,7 @@ export async function createWorkerRuntime(
       void (async () => {
         const nextSettings = await configStore.getSettings()
         accessControl.updateSettings(nextSettings)
-        await agentBridge.refreshSettings()
+        await botBridge.closeRevokedScopedRequests()
         if (
           !change?.key ||
           change.key === 'enableMcpServer' ||
@@ -1040,25 +1269,9 @@ export async function createWorkerRuntime(
   // Startup Initialization
   // ---------------------------------------------------------------------------
 
-  // Seed focused workspace snapshot if available
-  if (orca.host.has('workspace.readContext')) {
-    try {
-      const ctx = await orca.host.call('workspace.readContext')
-      if (ctx) {
-        await agentBridge.onWorkspaceChanged({ context: ctx })
-      }
-    } catch {
-      // Non-fatal on startup
-    }
-  }
-
-  // Prune stale Teams thread mappings in the background
-  void configStore.pruneTeamsThreads().catch(() => {})
-
-  // Start built-in MCP server if enabled (gracefully handles EADDRINUSE without throwing)
+  await botBridge.initialize()
   await reconcileMcpServer(initialSettings)
 
-  // Auto-connect ONLY when autoConnect === true AND both appId and appSecret are configured
   const shouldAutoConnect =
     overrides?.autoConnect !== undefined ? overrides.autoConnect : initialSettings.autoConnect
   if (shouldAutoConnect && initialSettings.appId.trim().length > 0) {
@@ -1091,7 +1304,6 @@ export async function createWorkerRuntime(
     disposables.length = 0
 
     commandRouter.dispose()
-    agentBridge.dispose()
     botBridge.dispose()
 
     await Promise.allSettled([tuituiManager.disconnect(), mcpServer.stop()])
@@ -1103,7 +1315,6 @@ export async function createWorkerRuntime(
     pairingManager,
     tuituiManager,
     botBridge,
-    agentBridge,
     teamsHandler,
     commandRouter,
     mcpServer,
@@ -1121,7 +1332,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     activeRuntime = null
   }
   activeRuntime = await createWorkerRuntime(orca, testOverrides ?? undefined)
-  orca.log('[tuitui-bot] Worker activated')
+  orca.log('[tuitui-bot] Worker activated (v0.2.0)')
 }
 
 export async function deactivate(): Promise<void> {

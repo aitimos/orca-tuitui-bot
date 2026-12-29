@@ -77,9 +77,7 @@ describe('TuituiMcpServer (Streamable HTTP JSON-RPC 2.0)', () => {
         kind: 'direct',
         targetId: 'alice',
         label: 'Alice',
-        mode: 'workspace',
-        workspaceId: 'ws_1',
-        notifyStates: ['blocked', 'done'],
+        botName: 'MyBot',
         updatedAt: 1000
       }
     ]
@@ -88,14 +86,20 @@ describe('TuituiMcpServer (Streamable HTTP JSON-RPC 2.0)', () => {
       uploadFileSpace: [] as unknown[],
       bridgeComplete: [] as unknown[]
     }
+    let activityCount = 0
 
     const deps: McpServerDeps = {
       isConnected: () => true,
       getSettings: async () => ({ ...settings }),
       listBindings: async () => bindings,
       isTargetAllowed: async (kind, targetId) =>
-        (kind === 'account' && targetId === 'alice') || (kind === 'team' && targetId === 'team_allowed'),
+        (kind === 'account' && targetId === 'alice') ||
+        (kind === 'group' && targetId === 'grp_1') ||
+        (kind === 'team' && targetId === 'team_allowed'),
       isSensitivePath: (filePath) => isSensitiveLocalPath(filePath),
+      onActivity: () => {
+        activityCount += 1
+      },
       onAudit: async () => {},
       sendMessage: async (p) => {
         calls.sendMessage.push(p)
@@ -268,6 +272,40 @@ describe('TuituiMcpServer (Streamable HTTP JSON-RPC 2.0)', () => {
       server.syncSettings({ enableMcpServer: true, mcpAllowAnyTarget: true })
       assert.equal(server.getStatus().allowAnyTarget, true)
       server.syncSettings({ enableMcpServer: true, mcpAllowAnyTarget: false })
+
+      // 7d. owner-dm mode blocks public group sends when mcpAllowAnyTarget=false, while allowing read-only history
+      settings.groupReplyMode = 'owner-dm'
+      const groupSendBlocked = await sendRawHttp({
+        port: status.port,
+        path: '/mcp',
+        body: {
+          jsonrpc: '2.0',
+          id: 63,
+          method: 'tools/call',
+          params: {
+            name: 'tuitui_send_message',
+            arguments: { targetType: 'group', targetId: 'grp_1', text: 'Should be blocked in owner-dm' }
+          }
+        }
+      })
+      assert.equal((groupSendBlocked.json as { result: { isError?: boolean } }).result.isError, true)
+
+      const groupHistOk = await sendRawHttp({
+        port: status.port,
+        path: '/mcp',
+        body: {
+          jsonrpc: '2.0',
+          id: 64,
+          method: 'tools/call',
+          params: {
+            name: 'tuitui_get_chat_history',
+            arguments: { targetType: 'group', targetId: 'grp_1', limit: 5 }
+          }
+        }
+      })
+      assert.equal((groupHistOk.json as { result: { isError?: boolean } }).result.isError, undefined)
+      settings.groupReplyMode = 'in-place'
+      assert.ok(activityCount > 0)
 
       // 8. tuitui_bridge_complete
       const bridgeRes = await sendRawHttp({

@@ -3,17 +3,26 @@ import * as panel from '../src/panel.js'
 import {
   DEFAULT_PLUGIN_SETTINGS,
   type DiagnosticsBundle,
-  type PluginStateSnapshot,
-  type WorkspaceSummary
+  type PluginStateSnapshot
 } from '../src/shared/types.js'
 
 function makeSnapshot(overrides?: Partial<PluginStateSnapshot>): PluginStateSnapshot {
   return {
-    connectionStatus: 'disconnected',
-    hasAppSecret: false,
-    botProfile: null,
-    settings: { ...DEFAULT_PLUGIN_SETTINGS },
-    adminAccountsResolved: [],
+    connectionStatus: 'connected',
+    hasAppSecret: true,
+    botProfile: {
+      appId: 'app_demo_001',
+      name: 'OrcaTuituiBot',
+      fetchedAt: 1_700_000_000_000
+    },
+    settings: {
+      ...DEFAULT_PLUGIN_SETTINGS,
+      appId: 'app_demo_001',
+      defaultBotName: 'MyBot',
+      adminAccounts: 'alice',
+      allowedGroups: 'grp_1'
+    },
+    adminAccountsResolved: ['alice'],
     pairing: { active: false },
     bindings: [
       {
@@ -21,40 +30,67 @@ function makeSnapshot(overrides?: Partial<PluginStateSnapshot>): PluginStateSnap
         kind: 'direct',
         targetId: 'alice',
         label: 'Alice DM',
-        mode: 'workspace',
-        workspaceId: 'ws_1',
-        workspaceName: 'api-service',
-        defaultAgent: 'claude',
-        notifyStates: ['blocked', 'waiting', 'done'],
+        botName: 'MyBot',
         updatedAt: 1_700_000_000_000
       }
     ],
     botRoutes: [
       {
-        name: 'release-bot',
-        description: 'Release helper',
+        name: 'MyBot',
+        description: 'Default assistant',
         enabled: true,
+        isDefault: true,
+        webhookConfigured: true,
+        webhookInvalid: false,
+        verifiedAt: '2026-12-29T08:00:00.000Z',
         webhookPreview: 'https://orca.local/****1234',
         updatedAt: 1_700_000_000_000
       }
     ],
+    pendingBridgeCount: 0,
+    discoveredTargets: [
+      {
+        id: 'group:grp_new',
+        kind: 'group',
+        targetId: 'grp_new',
+        name: 'Design Review',
+        firstSeenAt: 1_700_000_000_000,
+        lastSeenAt: 1_700_000_000_000,
+        mentions: 2,
+        adminMentioned: true
+      }
+    ],
+    allowedTargets: [
+      {
+        id: 'grp_1',
+        kind: 'group',
+        targetId: 'grp_1',
+        name: 'Eng Group',
+        allowAllMembers: false,
+        allowedMemberCount: 0,
+        allowedMembers: []
+      }
+    ],
+    groupMemberChatIdsResolved: [],
+    groupMemberAllowlistResolved: {},
     mcpServer: {
       enabled: true,
       running: true,
       url: 'http://127.0.0.1:19471/mcp',
       port: 19471,
-      allowAnyTarget: false
+      allowAnyTarget: false,
+      toolCount: 13
     },
     shortcutSync: {
-      synced: false,
-      count: 0
+      synced: true,
+      count: 6
     },
     checklist: [
       {
         id: 'credentials',
-        title: '配置机器人 AppID 与加密 AppSecret',
-        status: 'pending',
-        detail: '尚未配置 AppID 与 AppSecret'
+        title: '1. 配置推推机器人 AppID 与加密 AppSecret',
+        status: 'done',
+        detail: '已就绪'
       }
     ],
     auditLogs: [
@@ -63,50 +99,40 @@ function makeSnapshot(overrides?: Partial<PluginStateSnapshot>): PluginStateSnap
         timestamp: 1_700_000_000_000,
         level: 'info',
         category: 'mcp',
-        message: 'MCP server started',
-        detail: 'http://127.0.0.1:19471/mcp'
+        message: 'MCP server started'
       }
     ],
-    focusedWorkspace: {
-      workspaceId: 'ws_1',
-      displayName: 'api-service',
-      branch: 'main',
-      terminalCount: 1
-    },
     ...overrides
   }
 }
 
-describe('Tuitui Bot panel (src/panel.tsx)', () => {
-  test('renders all 4 tabs cleanly, handles credentials, pairing code, and diagnostics export with zero refusals', async () => {
+describe('Tuitui Bot panel v0.2.0 (src/panel.tsx)', () => {
+  test('renders setup wizard, self-check, discovered targets, routes, and diagnostics with zero refusals', async () => {
     let state = makeSnapshot()
-    const workspaces: WorkspaceSummary[] = [
-      {
-        id: 'ws_1',
-        name: 'api-service',
-        kind: 'worktree',
-        branch: 'main',
-        hostId: 'local',
-        statusState: 'active',
-        terminalCount: 1
-      }
-    ]
     const recordedRequests: Array<{ name: string; input: unknown }> = []
 
     const diagnosticsBundle: DiagnosticsBundle = {
       exportedAt: 1_700_000_001_000,
-      pluginVersion: '0.1.0',
-      connectionStatus: 'disconnected',
+      pluginVersion: '0.2.0',
+      connectionStatus: 'connected',
       hasAppId: true,
       hasAppSecret: true,
       apiBaseUrl: DEFAULT_PLUGIN_SETTINGS.apiBaseUrl,
       wsBaseUrl: DEFAULT_PLUGIN_SETTINGS.wsBaseUrl,
       botProfile: null,
       accessMode: 'allowlist',
-      adminCount: 0,
+      groupReplyMode: 'in-place',
+      allowOwnerInUnlistedGroups: false,
+      adminCount: 1,
       allowedAccountCount: 0,
-      allowedGroupCount: 0,
+      allowedGroupCount: 1,
       allowedTeamsChannelCount: 0,
+      groupMemberChatCount: 0,
+      groupMemberAllowlistGroupCount: 0,
+      discoveredTargetCount: 1,
+      verifiedRouteCount: 1,
+      persistedConversationCount: 1,
+      replyHandleCount: 0,
       bindingCount: 1,
       bindingsSummary: [],
       botRouteCount: 1,
@@ -119,30 +145,24 @@ describe('Tuitui Bot panel (src/panel.tsx)', () => {
     }
 
     const host = mockHost({
-      results: {
-        'secrets.protection': { status: 'os-keyring' },
-        'files.saveAs': { status: 'saved' }
-      },
       requests: {
         'tuitui.getState': () => {
           recordedRequests.push({ name: 'tuitui.getState', input: undefined })
           return state
         },
-        'tuitui.listWorkspaces': () => {
-          recordedRequests.push({ name: 'tuitui.listWorkspaces', input: undefined })
-          return workspaces
+        'tuitui.probeDm': (input) => {
+          recordedRequests.push({ name: 'tuitui.probeDm', input })
+          const selfCheck = {
+            state: 'sent' as const,
+            targetAccount: 'alice',
+            sentAt: Date.now()
+          }
+          state = { ...state, selfCheck }
+          return { ok: true, selfCheck }
         },
-        'tuitui.saveCredentials': (input) => {
-          recordedRequests.push({ name: 'tuitui.saveCredentials', input })
-          state = makeSnapshot({
-            hasAppSecret: true,
-            settings: {
-              ...state.settings,
-              appId: input.appId,
-              apiBaseUrl: input.apiBaseUrl ?? state.settings.apiBaseUrl,
-              wsBaseUrl: input.wsBaseUrl ?? state.settings.wsBaseUrl
-            }
-          })
+        'tuitui.allowDiscoveredTarget': (input) => {
+          recordedRequests.push({ name: 'tuitui.allowDiscoveredTarget', input })
+          state = { ...state, discoveredTargets: [] }
           return state
         },
         'tuitui.generatePairCode': () => {
@@ -160,47 +180,38 @@ describe('Tuitui Bot panel (src/panel.tsx)', () => {
 
     const p = await mount(panel, { host })
     try {
-      // Tab 1: Overview renders cleanly
-      assert.ok(p.find({ type: 'Heading', text: 'Tuitui Bot' }))
-      assert.ok(p.find({ type: 'Card', label: '配置检查清单' }))
-      assert.ok(p.find({ type: 'Button', text: '连接' }))
+      // Tab 1: Overview & Setup Wizard
+      assert.ok(p.find({ type: 'Heading', text: 'Tuitui Bot Bridge' }))
+      assert.ok(p.find({ type: 'CodeView', label: '挂载 MCP 工具命令' }))
+      assert.ok(p.find({ type: 'CodeView', label: '创建 Webhook 自动化命令' }))
 
-      // Tab 2: Switch to Credentials & Security
+      await p.press({ type: 'Button', text: '发送私聊自检卡' })
+      assert.ok(recordedRequests.some((r) => r.name === 'tuitui.probeDm'))
+
+      // Tab 2: Credentials, Group Privacy & Discovered Targets
       await p.select({ type: 'Tabs' }, 'credentials')
-      assert.ok(p.find({ type: 'Card', label: '机器人凭据' }))
+      assert.ok(p.find({ type: 'Card', label: '推推机器人凭据' }))
+      assert.ok(p.find({ type: 'Button', text: '加入白名单' }))
 
-      await p.type({ type: 'Input', label: 'App ID' }, 'app_panel_001', { replace: true })
-      await p.type({ type: 'Input', label: 'App Secret' }, 'secret_panel_xyz', { replace: true })
-      await p.press({ type: 'Button', text: '保存凭据' })
+      await p.press({ type: 'Button', text: '加入白名单' })
+      assert.ok(recordedRequests.some((r) => r.name === 'tuitui.allowDiscoveredTarget'))
 
-      const saveReq = recordedRequests.find((r) => r.name === 'tuitui.saveCredentials')
-      assert.ok(saveReq)
-      assert.equal((saveReq.input as { appId: string }).appId, 'app_panel_001')
-      assert.equal((saveReq.input as { appSecret: string }).appSecret, 'secret_panel_xyz')
-
-      // Generate 6-digit pairing code
-      await p.press({ type: 'Button', text: '生成 6 位认主码' })
+      await p.press({ type: 'Button', text: '生成 6 位配对码' })
       assert.ok(recordedRequests.some((r) => r.name === 'tuitui.generatePairCode'))
-      assert.ok(p.find({ type: 'CodeView', label: '认主指令' }))
 
-      // Tab 3: Switch to Bindings & Routing
+      // Tab 3: Bot Routes & Bindings
       await p.select({ type: 'Tabs' }, 'bindings')
-      assert.ok(p.find({ type: 'Card', label: '活跃会话绑定' }))
-      assert.ok(p.find({ type: 'Card', label: 'Orca Bot Webhook 路由' }))
+      assert.equal(p.rowsOf({ type: 'Table', label: 'Orca Bot 路由列表' }).length, 1)
       assert.equal(p.rowsOf({ type: 'Table', label: '活跃绑定列表' }).length, 1)
 
-      // Tab 4: Switch to Diagnostics & Logs
+      // Tab 4: Diagnostics & Logs
       await p.select({ type: 'Tabs' }, 'diagnostics')
-      assert.ok(p.find({ type: 'Card', label: '审计日志' }))
-      assert.ok(p.find({ type: 'Card', label: '脱敏诊断导出' }))
       assert.equal(p.rowsOf({ type: 'Table', label: '审计日志列表' }).length, 1)
 
-      // Export redacted diagnostics JSON
-      await p.press({ type: 'Button', text: '生成脱敏诊断 JSON' })
+      await p.press({ type: 'Button', text: '导出脱敏诊断 JSON' })
       assert.ok(recordedRequests.some((r) => r.name === 'tuitui.exportDiagnostics'))
       assert.ok(p.find({ type: 'CodeView', label: '脱敏诊断 JSON' }))
 
-      // Verify zero errors, zero warnings, zero refusals
       assert.deepEqual(p.errors, [])
       assert.deepEqual(p.warnings, [])
       assert.deepEqual(p.refusals, [])

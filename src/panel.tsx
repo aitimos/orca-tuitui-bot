@@ -1,18 +1,15 @@
 import {
   atom,
   Badge,
+  Box,
   Button,
   Callout,
   Card,
   CodeView,
   EmptyState,
-  files,
   Heading,
-  host,
-  IconButton,
   Input,
   KeyValue,
-  on,
   plugin,
   read,
   Row,
@@ -35,17 +32,20 @@ import {
 } from 'orca'
 import type {} from './shared/protocol'
 import {
+  buildAutomationCommand,
+  buildMcpToolCommand,
+  getRouteVerificationDisplay
+} from './shared/setup-guide'
+import {
   DEFAULT_PLUGIN_SETTINGS,
   type AuditLogEntry,
   type ConnectionStatus,
   type ConversationBinding,
   type ConversationKind,
-  type NotifyState,
+  type GroupReplyMode,
   type OrcaBotRouteMeta,
   type PluginStateSnapshot,
-  type RouteMode,
-  type SetupChecklistStatus,
-  type WorkspaceSummary
+  type SetupChecklistStatus
 } from './shared/types'
 
 type FeedbackBanner = {
@@ -55,24 +55,10 @@ type FeedbackBanner = {
   message: string
 }
 
-type SecretsProtectionStatus = 'os-keyring' | 'unavailable' | 'unknown'
-
-const MANUAL_OPTION = '__manual__'
 const DEFAULT_API_BASE_URL = DEFAULT_PLUGIN_SETTINGS.apiBaseUrl
 const DEFAULT_WS_BASE_URL = DEFAULT_PLUGIN_SETTINGS.wsBaseUrl
 const DEFAULT_MCP_URL = `http://127.0.0.1:${DEFAULT_PLUGIN_SETTINGS.mcpPort}/mcp`
 const MAX_AUDIT_LOGS = 200
-
-const AGENT_OPTIONS: readonly { value: string; label: string }[] = [
-  { value: 'claude', label: 'Claude Code (claude)' },
-  { value: 'codex', label: 'Codex (codex)' },
-  { value: 'gemini', label: 'Gemini CLI (gemini)' },
-  { value: 'antigravity', label: 'Antigravity (antigravity)' },
-  { value: 'opencode', label: 'OpenCode (opencode)' },
-  { value: 'cursor', label: 'Cursor Agent (cursor)' },
-  { value: 'kimi', label: 'Kimi (kimi)' },
-  { value: 'qwen-code', label: 'Qwen Code (qwen-code)' }
-]
 
 const KIND_OPTIONS: readonly { value: ConversationKind; label: string }[] = [
   { value: 'direct', label: '私聊 (direct)' },
@@ -80,9 +66,9 @@ const KIND_OPTIONS: readonly { value: ConversationKind; label: string }[] = [
   { value: 'channel', label: 'Teams 频道 (channel)' }
 ]
 
-const ROUTE_MODE_OPTIONS: readonly { value: RouteMode; label: string }[] = [
-  { value: 'workspace', label: 'Orca 工作区 (workspace)' },
-  { value: 'orca-bot', label: 'Orca Bot 桥接 (orca-bot)' }
+const GROUP_REPLY_MODE_OPTIONS: readonly { value: GroupReplyMode; label: string }[] = [
+  { value: 'in-place', label: '群内 / 频道内原地回复 (in-place)' },
+  { value: 'owner-dm', label: '私信回复给管理员 (owner-dm)' }
 ]
 
 const TEST_TARGET_OPTIONS: readonly { value: 'account' | 'group'; label: string }[] = [
@@ -90,12 +76,17 @@ const TEST_TARGET_OPTIONS: readonly { value: 'account' | 'group'; label: string 
   { value: 'group', label: '群聊 (group)' }
 ]
 
+const ROUTE_COLUMNS: readonly TableColumn[] = [
+  { key: 'name', label: 'Bot 名称', minWidth: 'sm' },
+  { key: 'status', label: '验证状态', width: 'sm' },
+  { key: 'enabled', label: '启用', width: 'xs' },
+  { key: 'webhook', label: 'Webhook (脱敏)', minWidth: 'sm', hideBelow: 'sm' }
+]
+
 const BINDING_COLUMNS: readonly TableColumn[] = [
   { key: 'kind', label: '类型', width: 'xs' },
   { key: 'labelTarget', label: '标签 / 目标 ID', minWidth: 'sm' },
-  { key: 'mode', label: '模式', width: 'sm' },
-  { key: 'target', label: '目标', minWidth: 'sm' },
-  { key: 'notifyStates', label: '通知状态', width: 'sm', hideBelow: 'sm' }
+  { key: 'botName', label: '目标 Orca Bot', minWidth: 'sm' }
 ]
 
 const AUDIT_LOG_COLUMNS: readonly TableColumn[] = [
@@ -107,1349 +98,1086 @@ const AUDIT_LOG_COLUMNS: readonly TableColumn[] = [
 
 // Core state atoms
 const stateAtom = atom<PluginStateSnapshot | null>(null)
-const workspacesAtom = atom<WorkspaceSummary[]>([])
 const loadingAtom = atom<boolean>(true)
 const busyActionAtom = atom<string | null>(null)
 const errorBannerAtom = atom<string | null>(null)
 const feedbackAtom = atom<FeedbackBanner | null>(null)
-const secretsProtectionAtom = atom<SecretsProtectionStatus>('unknown')
 const activeTabAtom = atom<string>('overview')
 
-// Tab 2: Credentials & Test Message form atoms
+// Tab 2: Credentials & Access form atoms
 const credAppIdAtom = atom<string>('')
 const credAppSecretAtom = atom<string>('')
 const credApiBaseUrlAtom = atom<string>(DEFAULT_API_BASE_URL)
 const credWsBaseUrlAtom = atom<string>(DEFAULT_WS_BASE_URL)
-const credDirtyAtom = atom<boolean>(false)
+const credHydratedAtom = atom<boolean>(false)
+
+const memberEditTargetAtom = atom<string>('')
+const memberEditAccountsAtom = atom<string>('')
 
 const testTargetTypeAtom = atom<'account' | 'group'>('account')
 const testTargetIdAtom = atom<string>('')
 const testMessageTextAtom = atom<string>('')
 
-// Tab 3: Bindings form atoms
-const selectedBindingKeysAtom = atom<string[]>([])
-const bindingEditIdAtom = atom<string | null>(null)
+// Tab 3: Bot Routes & Bindings form atoms
+const routeNameAtom = atom<string>('')
+const routeWebhookAtom = atom<string>('')
+const routeDescAtom = atom<string>('')
+const routeEnabledAtom = atom<boolean>(true)
+const routeSetDefaultAtom = atom<boolean>(true)
+const selectedRouteNameAtom = atom<string>('')
+
+const bindingEditIdAtom = atom<string>('')
 const bindingKindAtom = atom<ConversationKind>('direct')
 const bindingTargetIdAtom = atom<string>('')
 const bindingTeamIdAtom = atom<string>('')
 const bindingLabelAtom = atom<string>('')
-const bindingModeAtom = atom<RouteMode>('workspace')
-const bindingWorkspaceIdAtom = atom<string>('')
-const bindingWorkspaceManualAtom = atom<string>('')
-const bindingDefaultAgentAtom = atom<string>('claude')
 const bindingBotNameAtom = atom<string>('')
-const bindingBotNameManualAtom = atom<string>('')
-const bindingNotifyBlockedAtom = atom<boolean>(true)
-const bindingNotifyDoneAtom = atom<boolean>(true)
-const bindingAutoReplyTeamsPostAtom = atom<boolean>(true)
+const bindingAutoReplyTeamsAtom = atom<boolean>(true)
+const selectedBindingIdAtom = atom<string>('')
 
-// Tab 3: Orca Bot Webhook Routes form atoms
-const botRouteNameAtom = atom<string>('')
-const botRouteWebhookUrlAtom = atom<string>('')
-const botRouteDescriptionAtom = atom<string>('')
-const botRouteEnabledAtom = atom<boolean>(true)
-const botRouteEditingAtom = atom<boolean>(false)
-
-// Tab 4: Diagnostics export atoms
+// Tab 4: Diagnostics
 const diagnosticsJsonAtom = atom<string>('')
-const diagnosticsExportedAtAtom = atom<number | null>(null)
 
-function getErrorMessage(err: unknown): string {
+function formatTime(ts?: number): string {
+  if (!ts) return '—'
+  try {
+    const d = new Date(ts)
+    const pad = (n: number) => String(n).padStart(2, '0')
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+  } catch {
+    return '—'
+  }
+}
+
+function formatError(err: unknown): string {
   if (err instanceof Error && err.message) return err.message
-  if (typeof err === 'string' && err) return err
-  return '操作失败，请查看审计日志'
+  if (typeof err === 'string') return err
+  return '操作失败，请检查日志。'
 }
 
-function maskAppId(appId?: string): string {
-  const trimmed = (appId ?? '').trim()
-  if (!trimmed) return '未配置'
-  if (trimmed.length <= 4) return '****'
-  const underscoreIdx = trimmed.indexOf('_')
-  if (underscoreIdx > 0 && underscoreIdx <= 8 && trimmed.length - underscoreIdx - 1 > 4) {
-    return `${trimmed.slice(0, underscoreIdx + 1)}****${trimmed.slice(-4)}`
-  }
-  if (trimmed.length <= 8) {
-    return `${trimmed.slice(0, 2)}****${trimmed.slice(-2)}`
-  }
-  return `${trimmed.slice(0, 4)}****${trimmed.slice(-4)}`
-}
-
-function formatClock(timestamp?: number): string {
-  if (!timestamp || !Number.isFinite(timestamp)) return '-'
-  const d = new Date(timestamp)
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
-}
-
-function formatDateTime(timestamp?: number): string {
-  if (!timestamp || !Number.isFinite(timestamp)) return '-'
-  const d = new Date(timestamp)
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
-}
-
-function getConnectionBadge(status: ConnectionStatus): { label: string; tone: Tone } {
+function connectionTone(status: ConnectionStatus): Tone {
   switch (status) {
     case 'connected':
-      return { label: '已连接', tone: 'success' }
+      return 'success'
     case 'connecting':
-      return { label: '连接中', tone: 'warning' }
     case 'reconnecting':
-      return { label: '重连中', tone: 'warning' }
+      return 'warning'
     case 'error':
-      return { label: '连接异常', tone: 'danger' }
-    case 'disconnected':
+      return 'danger'
     default:
-      return { label: '未连接', tone: 'neutral' }
+      return 'neutral'
   }
 }
 
-function getChecklistBadge(status: SetupChecklistStatus): { label: string; tone: Tone } {
+function connectionLabel(status: ConnectionStatus): string {
+  switch (status) {
+    case 'connected':
+      return '在线'
+    case 'connecting':
+      return '连接中...'
+    case 'reconnecting':
+      return '重连中...'
+    case 'error':
+      return '连接异常'
+    default:
+      return '离线'
+  }
+}
+
+function checklistTone(status: SetupChecklistStatus): Tone {
   switch (status) {
     case 'done':
-      return { label: '已就绪', tone: 'success' }
+      return 'success'
     case 'warning':
-      return { label: '需注意', tone: 'warning' }
+      return 'warning'
     case 'error':
-      return { label: '异常', tone: 'danger' }
-    case 'pending':
+      return 'danger'
     default:
-      return { label: '待完成', tone: 'neutral' }
+      return 'neutral'
   }
 }
 
-function getKindLabel(kind: ConversationKind): string {
+function checklistLabel(status: SetupChecklistStatus): string {
+  switch (status) {
+    case 'done':
+      return '已完成'
+    case 'warning':
+      return '待确认'
+    case 'error':
+      return '异常'
+    default:
+      return '待配置'
+  }
+}
+
+function kindLabel(kind: ConversationKind): string {
   switch (kind) {
     case 'direct':
       return '私聊'
     case 'group':
       return '群聊'
     case 'channel':
-      return '频道'
+      return 'Teams 频道'
   }
 }
 
-function formatNotifyStates(states: readonly NotifyState[]): string {
-  if (!states.length) return '关闭'
-  const labels: string[] = []
-  if (states.includes('blocked') || states.includes('waiting')) labels.push('阻塞/等待')
-  if (states.includes('done')) labels.push('完成')
-  return labels.length ? labels.join(', ') : states.join(', ')
-}
-
-function syncCredentialsFromState(snapshot: PluginStateSnapshot, force = false): void {
-  if (!force && read(credDirtyAtom)) return
-  set(credAppIdAtom, snapshot.settings.appId || '')
+function hydrateCredentialFields(snapshot: PluginStateSnapshot, force = false): void {
+  if (!force && read(credHydratedAtom)) return
+  set(credAppIdAtom, snapshot.settings.appId ?? '')
   set(credApiBaseUrlAtom, snapshot.settings.apiBaseUrl || DEFAULT_API_BASE_URL)
   set(credWsBaseUrlAtom, snapshot.settings.wsBaseUrl || DEFAULT_WS_BASE_URL)
-  if (force) {
-    set(credDirtyAtom, false)
-  }
+  set(credHydratedAtom, true)
 }
 
-function applyStateSnapshot(snapshot: PluginStateSnapshot): void {
+function applySnapshot(snapshot: PluginStateSnapshot): void {
   set(stateAtom, snapshot)
-  syncCredentialsFromState(snapshot, false)
-
-  const existingIds = new Set(snapshot.bindings.map((b) => b.id))
-  const currentSelected = read(selectedBindingKeysAtom)
-  const pruned = currentSelected.filter((id) => existingIds.has(id))
-  if (pruned.length !== currentSelected.length) {
-    set(selectedBindingKeysAtom, pruned)
+  hydrateCredentialFields(snapshot, false)
+  if (!read(bindingBotNameAtom)) {
+    const fallback =
+      snapshot.settings.defaultBotName ||
+      snapshot.botRoutes.find((r) => r.enabled)?.name ||
+      ''
+    if (fallback) set(bindingBotNameAtom, fallback)
   }
 }
 
-function appendAuditLog(entry: AuditLogEntry): void {
-  update(stateAtom, (prev) => {
-    if (!prev) return prev
-    const filtered = prev.auditLogs.filter((item) => item.id !== entry.id)
-    const nextLogs = [entry, ...filtered].slice(0, MAX_AUDIT_LOGS)
-    return { ...prev, auditLogs: nextLogs }
-  })
-}
-
-async function fetchWorkspaces(signal?: AbortSignal): Promise<void> {
-  const list = await plugin.request('tuitui.listWorkspaces', undefined, signal ? { signal } : undefined)
-  if (signal?.aborted) return
-  set(workspacesAtom, list)
-
-  const currentWs = read(bindingWorkspaceIdAtom)
-  if (!currentWs && list.length > 0) {
-    set(bindingWorkspaceIdAtom, list[0].id)
-  }
-}
-
-async function refreshAll(signal?: AbortSignal): Promise<void> {
-  set(loadingAtom, true)
-  const errors: string[] = []
-
-  const [stateRes, wsRes, secRes] = await Promise.allSettled([
-    plugin.request('tuitui.getState', undefined, signal ? { signal } : undefined),
-    plugin.request('tuitui.listWorkspaces', undefined, signal ? { signal } : undefined),
-    host.has('secrets.protection')
-      ? host.call('secrets.protection', undefined, signal ? { signal } : undefined)
-      : Promise.resolve(null)
-  ])
-
-  if (signal?.aborted) return
-
-  if (stateRes.status === 'fulfilled') {
-    applyStateSnapshot(stateRes.value)
-  } else {
-    errors.push(`获取插件状态失败：${getErrorMessage(stateRes.reason)}`)
-  }
-
-  if (wsRes.status === 'fulfilled') {
-    set(workspacesAtom, wsRes.value)
-    if (!read(bindingWorkspaceIdAtom) && wsRes.value.length > 0) {
-      set(bindingWorkspaceIdAtom, wsRes.value[0].id)
-    }
-  } else {
-    errors.push(`获取工作区列表失败：${getErrorMessage(wsRes.reason)}`)
-  }
-
-  if (secRes.status === 'fulfilled' && secRes.value) {
-    set(secretsProtectionAtom, secRes.value.status)
-  } else if (secRes.status === 'rejected') {
-    set(secretsProtectionAtom, 'unknown')
-  }
-
-  set(errorBannerAtom, errors.length > 0 ? errors.join('；') : null)
-  set(loadingAtom, false)
-}
-
-async function runAction(
-  actionName: string,
+async function runAction<T>(
+  actionKey: string,
   tab: FeedbackBanner['tab'],
-  fn: () => Promise<{ tone: Tone; title: string; message: string } | void>
+  fn: () => Promise<T>,
+  onSuccess?: (result: T) => FeedbackBanner | null | void
 ): Promise<void> {
   if (read(busyActionAtom)) return
-  set(busyActionAtom, actionName)
+  set(busyActionAtom, actionKey)
+  set(errorBannerAtom, null)
   try {
-    const result = await fn()
-    if (result) {
-      set(feedbackAtom, { tab, ...result })
-    }
+    const res = await fn()
+    const banner = onSuccess?.(res)
+    if (banner) set(feedbackAtom, banner)
   } catch (err) {
     set(feedbackAtom, {
       tab,
       tone: 'danger',
       title: '操作失败',
-      message: getErrorMessage(err)
+      message: formatError(err)
     })
   } finally {
     set(busyActionAtom, null)
   }
 }
 
-function resetBindingForm(): void {
-  const workspaces = read(workspacesAtom)
-  const state = read(stateAtom)
-  set(bindingEditIdAtom, null)
-  set(bindingKindAtom, 'direct')
-  set(bindingTargetIdAtom, '')
-  set(bindingTeamIdAtom, '')
-  set(bindingLabelAtom, '')
-  set(bindingModeAtom, 'workspace')
-  set(bindingWorkspaceIdAtom, workspaces[0]?.id ?? MANUAL_OPTION)
-  set(bindingWorkspaceManualAtom, '')
-  set(bindingDefaultAgentAtom, state?.settings.defaultAgent || 'claude')
-  set(bindingBotNameAtom, state?.botRoutes[0]?.name ?? MANUAL_OPTION)
-  set(bindingBotNameManualAtom, '')
-  set(bindingNotifyBlockedAtom, true)
-  set(bindingNotifyDoneAtom, true)
-  set(bindingAutoReplyTeamsPostAtom, true)
+async function refreshState(): Promise<void> {
+  set(loadingAtom, true)
+  set(errorBannerAtom, null)
+  try {
+    const snapshot = await plugin.request('tuitui.getState')
+    applySnapshot(snapshot)
+  } catch (err) {
+    set(errorBannerAtom, `无法加载 Tuitui Bot 状态：${formatError(err)}`)
+  } finally {
+    set(loadingAtom, false)
+  }
 }
 
-function loadBindingIntoForm(bindingId: string): void {
-  const state = read(stateAtom)
-  const workspaces = read(workspacesAtom)
-  const binding = state?.bindings.find((item) => item.id === bindingId)
-  if (!binding) return
+function selectRouteForEdit(route: OrcaBotRouteMeta): void {
+  set(selectedRouteNameAtom, route.name)
+  set(routeNameAtom, route.name)
+  set(routeWebhookAtom, '')
+  set(routeDescAtom, route.description ?? '')
+  set(routeEnabledAtom, route.enabled)
+  set(routeSetDefaultAtom, Boolean(route.isDefault))
+}
 
+function resetRouteForm(): void {
+  set(selectedRouteNameAtom, '')
+  set(routeNameAtom, '')
+  set(routeWebhookAtom, '')
+  set(routeDescAtom, '')
+  set(routeEnabledAtom, true)
+  set(routeSetDefaultAtom, false)
+}
+
+function selectBindingForEdit(binding: ConversationBinding): void {
+  set(selectedBindingIdAtom, binding.id)
   set(bindingEditIdAtom, binding.id)
   set(bindingKindAtom, binding.kind)
   set(bindingTargetIdAtom, binding.targetId)
   set(bindingTeamIdAtom, binding.teamId ?? '')
   set(bindingLabelAtom, binding.label)
-  set(bindingModeAtom, binding.mode)
-
-  if (binding.workspaceId) {
-    const matched = workspaces.some((ws) => ws.id === binding.workspaceId)
-    if (matched) {
-      set(bindingWorkspaceIdAtom, binding.workspaceId)
-      set(bindingWorkspaceManualAtom, '')
-    } else {
-      set(bindingWorkspaceIdAtom, MANUAL_OPTION)
-      set(bindingWorkspaceManualAtom, binding.workspaceId)
-    }
-  } else {
-    set(bindingWorkspaceIdAtom, workspaces[0]?.id ?? MANUAL_OPTION)
-    set(bindingWorkspaceManualAtom, '')
-  }
-
-  set(bindingDefaultAgentAtom, binding.defaultAgent || state?.settings.defaultAgent || 'claude')
-
-  if (binding.botName) {
-    const matchedBot = state?.botRoutes.some((r) => r.name === binding.botName) ?? false
-    if (matchedBot) {
-      set(bindingBotNameAtom, binding.botName)
-      set(bindingBotNameManualAtom, '')
-    } else {
-      set(bindingBotNameAtom, MANUAL_OPTION)
-      set(bindingBotNameManualAtom, binding.botName)
-    }
-  } else {
-    set(bindingBotNameAtom, state?.botRoutes[0]?.name ?? MANUAL_OPTION)
-    set(bindingBotNameManualAtom, '')
-  }
-
-  set(
-    bindingNotifyBlockedAtom,
-    binding.notifyStates.includes('blocked') || binding.notifyStates.includes('waiting')
-  )
-  set(bindingNotifyDoneAtom, binding.notifyStates.includes('done'))
-  set(bindingAutoReplyTeamsPostAtom, binding.autoReplyTeamsPost ?? true)
+  set(bindingBotNameAtom, binding.botName)
+  set(bindingAutoReplyTeamsAtom, binding.autoReplyTeamsPost !== false)
 }
 
-function resetBotRouteForm(): void {
-  set(botRouteNameAtom, '')
-  set(botRouteWebhookUrlAtom, '')
-  set(botRouteDescriptionAtom, '')
-  set(botRouteEnabledAtom, true)
-  set(botRouteEditingAtom, false)
+function resetBindingForm(defaultBotName: string): void {
+  set(selectedBindingIdAtom, '')
+  set(bindingEditIdAtom, '')
+  set(bindingKindAtom, 'direct')
+  set(bindingTargetIdAtom, '')
+  set(bindingTeamIdAtom, '')
+  set(bindingLabelAtom, '')
+  set(bindingBotNameAtom, defaultBotName)
+  set(bindingAutoReplyTeamsAtom, true)
 }
 
-function loadBotRouteIntoForm(route: OrcaBotRouteMeta): void {
-  set(botRouteNameAtom, route.name)
-  set(botRouteWebhookUrlAtom, '')
-  set(botRouteDescriptionAtom, route.description ?? '')
-  set(botRouteEnabledAtom, route.enabled)
-  set(botRouteEditingAtom, true)
-}
-
-// Event handlers
-function handleRefresh(): void {
-  void refreshAll()
-}
-
-function handleConnect(): void {
-  void runAction('connect', 'overview', async () => {
-    const next = await plugin.request('tuitui.connect')
-    applyStateSnapshot(next)
-    return {
-      tone: next.connectionStatus === 'connected' ? 'success' : 'warning',
-      title: next.connectionStatus === 'connected' ? '已连接推推' : '已发起连接',
-      message: next.lastError
-        ? `当前状态：${getConnectionBadge(next.connectionStatus).label}（${next.lastError}）`
-        : `当前状态：${getConnectionBadge(next.connectionStatus).label}`
-    }
-  })
-}
-
-function handleDisconnect(): void {
-  void runAction('disconnect', 'overview', async () => {
-    const next = await plugin.request('tuitui.disconnect')
-    applyStateSnapshot(next)
-    return {
-      tone: 'neutral',
-      title: '已断开连接',
-      message: '已主动关闭与推推的长连接。'
-    }
-  })
-}
-
-function handleSyncShortcuts(): void {
-  void runAction('syncShortcuts', 'overview', async () => {
-    const res = await plugin.request('tuitui.syncShortcuts')
-    const latest = await plugin.request('tuitui.getState').catch(() => null)
-    if (latest) applyStateSnapshot(latest)
-    if (!res.ok) {
-      return {
-        tone: 'danger',
-        title: '快捷指令同步失败',
-        message: res.error || '未能同步快捷指令到推推机器人'
-      }
-    }
-    return {
-      tone: 'success',
-      title: '快捷指令已同步',
-      message: `已成功同步 ${res.count} 条快捷指令。`
-    }
-  })
-}
-
-function handlePushCurrentSummary(): void {
-  void runAction('pushCurrentSummary', 'overview', async () => {
-    const res = await plugin.request('tuitui.pushCurrentSummary')
-    if (!res.ok) {
-      return {
-        tone: 'danger',
-        title: '推送工作区摘要失败',
-        message: res.error || '当前无可用聚焦工作区或目标绑定'
-      }
-    }
-    return {
-      tone: 'success',
-      title: '摘要已推送',
-      message: `已向 ${res.sentTo} 个推推目标推送当前工作区摘要。`
-    }
-  })
-}
-
-function handleSaveCredentials(): void {
-  void runAction('saveCredentials', 'credentials', async () => {
-    const appId = read(credAppIdAtom).trim()
-    const appSecret = read(credAppSecretAtom).trim()
-    const apiBaseUrl = read(credApiBaseUrlAtom).trim() || DEFAULT_API_BASE_URL
-    const wsBaseUrl = read(credWsBaseUrlAtom).trim() || DEFAULT_WS_BASE_URL
-
-    if (!appId) {
-      return {
-        tone: 'warning',
-        title: '请填写 App ID',
-        message: 'App ID 不能为空。'
-      }
-    }
-
-    const next = await plugin.request('tuitui.saveCredentials', {
-      appId,
-      ...(appSecret ? { appSecret } : {}),
-      apiBaseUrl,
-      wsBaseUrl
-    })
-    applyStateSnapshot(next)
-    syncCredentialsFromState(next, true)
-    set(credAppSecretAtom, '')
-    return {
-      tone: 'success',
-      title: '凭据已保存',
-      message: appSecret
-        ? 'AppID、接口地址及加密 AppSecret 已更新。'
-        : 'AppID 与接口地址已更新（保留原有加密 AppSecret）。'
-    }
-  })
-}
-
-function handleTestConnection(): void {
-  void runAction('testConnection', 'credentials', async () => {
-    const res = await plugin.request('tuitui.testConnection')
-    const latest = await plugin.request('tuitui.getState').catch(() => null)
-    if (latest) applyStateSnapshot(latest)
-    if (!res.ok) {
-      return {
-        tone: 'danger',
-        title: '连接测试失败',
-        message: res.error || '无法通过当前凭据访问推推 API'
-      }
-    }
-    const botLabel =
-      res.bot?.name || res.bot?.nickname || res.bot?.account || res.bot?.appId || '推推机器人'
-    return {
-      tone: 'success',
-      title: '连接测试通过',
-      message: `已成功验证机器人：${botLabel}`
-    }
-  })
-}
-
-function handleGeneratePairCode(): void {
-  void runAction('generatePairCode', 'credentials', async () => {
-    const pairing = await plugin.request('tuitui.generatePairCode')
-    update(stateAtom, (prev) => (prev ? { ...prev, pairing } : prev))
-    return {
-      tone: 'success',
-      title: '已生成 6 位认主码',
-      message: pairing.code
-        ? `请在推推私聊机器人发送：/pair ${pairing.code}`
-        : '认主码已生成。'
-    }
-  })
-}
-
-function handleClearPairCode(): void {
-  void runAction('clearPairCode', 'credentials', async () => {
-    const pairing = await plugin.request('tuitui.clearPairCode')
-    update(stateAtom, (prev) => (prev ? { ...prev, pairing } : prev))
-    return {
-      tone: 'neutral',
-      title: '已撤销认主码',
-      message: '当前一次性认主码已失效。'
-    }
-  })
-}
-
-function handleSendTestMessage(): void {
-  void runAction('sendTestMessage', 'credentials', async () => {
-    const targetType = read(testTargetTypeAtom)
-    const targetId = read(testTargetIdAtom).trim()
-    const text = read(testMessageTextAtom).trim()
-    if (!targetId) {
-      return {
-        tone: 'warning',
-        title: '请填写目标 ID',
-        message: '请输入接收测试消息的账号 ID 或群组 ID。'
-      }
-    }
-    const res = await plugin.request('tuitui.sendTestMessage', {
-      targetType,
-      targetId,
-      ...(text ? { text } : {})
-    })
-    if (!res.ok) {
-      return {
-        tone: 'danger',
-        title: '测试消息发送失败',
-        message: res.error || '请检查连接状态与目标 ID 是否正确'
-      }
-    }
-    return {
-      tone: 'success',
-      title: '测试消息已发送',
-      message: `已向 ${targetType === 'group' ? '群聊' : '账号'} ${targetId} 发送测试消息。`
-    }
-  })
-}
-
-function handleSaveBinding(): void {
-  void runAction('upsertBinding', 'bindings', async () => {
-    const kind = read(bindingKindAtom)
-    const targetId = read(bindingTargetIdAtom).trim()
-    const teamId = read(bindingTeamIdAtom).trim()
-    const label = read(bindingLabelAtom).trim()
-    const mode = read(bindingModeAtom)
-    const editId = read(bindingEditIdAtom)
-    const workspaces = read(workspacesAtom)
-    const botRoutes = read(stateAtom)?.botRoutes ?? []
-
-    if (!targetId) {
-      return {
-        tone: 'warning',
-        title: '请填写目标 ID',
-        message: '会话目标 ID（account / group_id / channel_id）不能为空。'
-      }
-    }
-    if (kind === 'channel' && !teamId) {
-      return {
-        tone: 'warning',
-        title: '请填写 Team ID',
-        message: '绑定 Teams 频道时必须提供 teamId。'
-      }
-    }
-
-    const notifyStates: NotifyState[] = []
-    if (read(bindingNotifyBlockedAtom)) {
-      notifyStates.push('blocked', 'waiting')
-    }
-    if (read(bindingNotifyDoneAtom)) {
-      notifyStates.push('done')
-    }
-
-    let workspaceId: string | undefined
-    let workspaceName: string | undefined
-    let defaultAgent: string | undefined
-    let botName: string | undefined
-
-    if (mode === 'workspace') {
-      const selectedWs = read(bindingWorkspaceIdAtom) || workspaces[0]?.id || MANUAL_OPTION
-      const useManual = workspaces.length === 0 || selectedWs === MANUAL_OPTION
-      workspaceId = (useManual ? read(bindingWorkspaceManualAtom) : selectedWs).trim()
-      if (!workspaceId) {
-        return {
-          tone: 'warning',
-          title: '请选择或输入工作区',
-          message: '工作区模式需要绑定一个目标 Orca 工作区。'
-        }
-      }
-      workspaceName = workspaces.find((ws) => ws.id === workspaceId)?.name
-      defaultAgent = read(bindingDefaultAgentAtom) || 'claude'
-    } else {
-      const selectedBot = read(bindingBotNameAtom) || botRoutes[0]?.name || MANUAL_OPTION
-      const useManualBot = botRoutes.length === 0 || selectedBot === MANUAL_OPTION
-      botName = (useManualBot ? read(bindingBotNameManualAtom) : selectedBot).trim()
-      if (!botName) {
-        return {
-          tone: 'warning',
-          title: '请指定 Orca Bot 名称',
-          message: 'Orca Bot 桥接模式需要选择或输入一个 Bot 名称。'
-        }
-      }
-    }
-
-    const bindings = await plugin.request('tuitui.upsertBinding', {
-      ...(editId ? { id: editId } : {}),
-      kind,
-      targetId,
-      ...(kind === 'channel' ? { teamId } : {}),
-      label: label || targetId,
-      mode,
-      ...(mode === 'workspace' ? { workspaceId, workspaceName, defaultAgent } : { botName }),
-      notifyStates,
-      ...(kind === 'channel' ? { autoReplyTeamsPost: read(bindingAutoReplyTeamsPostAtom) } : {})
-    })
-
-    update(stateAtom, (prev) => (prev ? { ...prev, bindings } : prev))
-    resetBindingForm()
-    return {
-      tone: 'success',
-      title: '绑定已保存',
-      message: `已保存 ${getKindLabel(kind)}绑定：${label || targetId}`
-    }
-  })
-}
-
-function handleRemoveSelectedBinding(): void {
-  const selected = read(selectedBindingKeysAtom)
-  const targetId = selected[0]
-  if (!targetId) return
-
-  void runAction('removeBinding', 'bindings', async () => {
-    const bindings = await plugin.request('tuitui.removeBinding', { id: targetId })
-    update(stateAtom, (prev) => (prev ? { ...prev, bindings } : prev))
-    set(selectedBindingKeysAtom, [])
-    if (read(bindingEditIdAtom) === targetId) {
-      resetBindingForm()
-    }
-    return {
-      tone: 'neutral',
-      title: '绑定已删除',
-      message: `已移除绑定 ${targetId}。`
-    }
-  })
-}
-
-function handleSaveBotRoute(): void {
-  void runAction('upsertBotRoute', 'bindings', async () => {
-    const name = read(botRouteNameAtom).trim()
-    const webhookUrl = read(botRouteWebhookUrlAtom).trim()
-    const description = read(botRouteDescriptionAtom).trim()
-    const enabled = read(botRouteEnabledAtom)
-    const isEditing = read(botRouteEditingAtom)
-
-    if (!name) {
-      return {
-        tone: 'warning',
-        title: '请填写 Bot 名称',
-        message: 'Orca Bot 路由名称不能为空。'
-      }
-    }
-    if (!isEditing && !webhookUrl) {
-      return {
-        tone: 'warning',
-        title: '请填写 Webhook URL',
-        message: '新建 Orca Bot 路由时必须提供 Webhook URL。'
-      }
-    }
-
-    const botRoutes = await plugin.request('tuitui.upsertBotRoute', {
-      name,
-      ...(webhookUrl ? { webhookUrl } : {}),
-      ...(description ? { description } : {}),
-      enabled
-    })
-    update(stateAtom, (prev) => (prev ? { ...prev, botRoutes } : prev))
-    resetBotRouteForm()
-    return {
-      tone: 'success',
-      title: isEditing ? 'Bot 路由已更新' : 'Bot 路由已保存',
-      message: `已配置 Orca Bot 路由：${name}`
-    }
-  })
-}
-
-function handleRemoveBotRoute(name: string): void {
-  void runAction(`removeBotRoute:${name}`, 'bindings', async () => {
-    const botRoutes = await plugin.request('tuitui.removeBotRoute', { name })
-    update(stateAtom, (prev) => (prev ? { ...prev, botRoutes } : prev))
-    if (read(botRouteNameAtom).trim() === name) {
-      resetBotRouteForm()
-    }
-    return {
-      tone: 'neutral',
-      title: 'Bot 路由已删除',
-      message: `已移除 Orca Bot 路由：${name}`
-    }
-  })
-}
-
-function handleClearAuditLogs(): void {
-  void runAction('clearAuditLogs', 'diagnostics', async () => {
-    await plugin.request('tuitui.clearAuditLogs')
-    update(stateAtom, (prev) => (prev ? { ...prev, auditLogs: [] } : prev))
-    return {
-      tone: 'neutral',
-      title: '日志已清空',
-      message: '所有本地审计日志记录已清除。'
-    }
-  })
-}
-
-function handleExportDiagnostics(): void {
-  void runAction('exportDiagnostics', 'diagnostics', async () => {
-    const bundle = await plugin.request('tuitui.exportDiagnostics')
-    set(diagnosticsJsonAtom, JSON.stringify(bundle, null, 2))
-    set(diagnosticsExportedAtAtom, bundle.exportedAt || Date.now())
-    return {
-      tone: 'success',
-      title: '已生成脱敏诊断 JSON',
-      message: '已排除所有密钥、账号名和聊天正文，可直接复制或保存用于排查。'
-    }
-  })
-}
-
-function handleSaveDiagnosticsFile(): void {
-  const json = read(diagnosticsJsonAtom)
-  if (!json) return
-  void runAction('saveDiagnosticsFile', 'diagnostics', async () => {
-    const res = await files.saveAs({
-      suggestedName: 'tuitui-bot-diagnostics.json',
-      mimeType: 'application/json',
-      data: json
-    })
-    if (res.status === 'saved') {
-      return {
-        tone: 'success',
-        title: '诊断文件已保存',
-        message: '脱敏诊断 JSON 已导出到本地文件。'
-      }
-    }
-    return undefined
-  })
-}
-
-// Panel setup lifecycle
-export function setup(ctx: PanelContext): void {
-  ctx.subscriptions.push(
-    plugin.on('tuitui.stateChanged', (snapshot) => {
-      if (ctx.signal.aborted) return
-      applyStateSnapshot(snapshot)
-      set(errorBannerAtom, null)
-    })
-  )
-
-  ctx.subscriptions.push(
-    plugin.on('tuitui.logAppended', (entry) => {
-      if (ctx.signal.aborted) return
-      appendAuditLog(entry)
-    })
-  )
-
-  try {
-    ctx.subscriptions.push(
-      on('workspace.created', () => {
-        if (!ctx.signal.aborted) void fetchWorkspaces(ctx.signal).catch(() => {})
-      })
-    )
-    ctx.subscriptions.push(
-      on('workspace.removed', () => {
-        if (!ctx.signal.aborted) void fetchWorkspaces(ctx.signal).catch(() => {})
-      })
-    )
-  } catch {
-    // Ignore if workspace events are unavailable in this host environment.
-  }
-
-  void refreshAll(ctx.signal)
-}
-
-function TabFeedback(props: { tab: FeedbackBanner['tab'] }) {
-  const feedback = read(feedbackAtom)
-  if (!feedback || feedback.tab !== props.tab) return null
+function renderFeedback(tab: FeedbackBanner['tab']) {
+  const fb = read(feedbackAtom)
+  if (!fb || fb.tab !== tab) return null
   return (
-    <Callout tone={feedback.tone} title={feedback.title}>
-      {feedback.message}
+    <Callout tone={fb.tone} title={fb.title}>
+      <Text size="sm">{fb.message}</Text>
     </Callout>
   )
 }
 
-function OverviewTab(props: { state: PluginStateSnapshot | null; isBusy: boolean }) {
-  const { state, isBusy } = props
-  const status: ConnectionStatus = state?.connectionStatus ?? 'disconnected'
-  const isActiveConnection =
-    status === 'connected' || status === 'connecting' || status === 'reconnecting'
+// -----------------------------------------------------------------------------
+// Tab 1: Overview & Setup Wizard
+// -----------------------------------------------------------------------------
 
-  const botNameDisplay = state?.botProfile
-    ? [state.botProfile.name || state.botProfile.nickname, state.botProfile.account]
-        .filter((part): part is string => Boolean(part))
-        .join(' / ') || '已获取机器人信息'
-    : '未连接'
+function renderOverviewTab(snapshot: PluginStateSnapshot, busy: string | null) {
+  const mcpUrl = snapshot.mcpServer.url || DEFAULT_MCP_URL
+  const wizardBotName =
+    snapshot.settings.defaultBotName ||
+    snapshot.botRoutes.find((r) => r.enabled)?.name ||
+    'MyBot'
 
-  const mcp = state?.mcpServer
-  const mcpToolCount = mcp?.toolCount
-  const mcpStatusText = !mcp
-    ? '未知'
-    : !mcp.enabled
-      ? '已禁用'
-      : mcp.running
-        ? typeof mcpToolCount === 'number'
-          ? `${mcp.url} · ${mcpToolCount} 个工具`
-          : `${mcp.url} · 运行中`
-        : `${mcp.url} · 未启动`
+  const defaultRoute = snapshot.botRoutes.find((r) => r.isDefault)
+  const routeBadge = defaultRoute
+    ? getRouteVerificationDisplay(defaultRoute)
+    : { label: '— 未配置', tone: 'warning' as Tone }
 
-  const kvItems: KeyValueItem[] = [
-    { label: '机器人名称 / 账号', value: botNameDisplay },
-    { label: 'App ID', value: maskAppId(state?.settings.appId), code: true },
+  const selfCheck = snapshot.selfCheck
+  const selfCheckLabel = !selfCheck
+    ? '未自检'
+    : selfCheck.state === 'confirmed'
+      ? `已通过 (${((selfCheck.latencyMs ?? 0) / 1000).toFixed(1)}s)`
+      : selfCheck.state === 'sent'
+        ? `等待 ${selfCheck.targetAccount} 点击...`
+        : `失败：${selfCheck.error ?? '未知错误'}`
+  const selfCheckTone: Tone = !selfCheck
+    ? 'neutral'
+    : selfCheck.state === 'confirmed'
+      ? 'success'
+      : selfCheck.state === 'sent'
+        ? 'warning'
+        : 'danger'
+
+  const statusItems: KeyValueItem[] = [
     {
-      label: '访问控制模式',
-      value: state?.settings.accessMode === 'open' ? '开放模式 (open)' : '白名单模式 (allowlist)',
-      tone: state?.settings.accessMode === 'open' ? 'warning' : 'success'
+      label: '机器人名称',
+      value: snapshot.botProfile?.name || snapshot.settings.appId || '未配置'
     },
     {
-      label: 'MCP 服务',
-      value: mcpStatusText,
-      code: Boolean(mcp?.running),
-      tone: mcp?.running ? 'success' : mcp?.lastError ? 'danger' : 'neutral'
+      label: '默认 Orca Bot',
+      value: snapshot.settings.defaultBotName || '未设置'
     },
     {
-      label: '活跃绑定数',
-      value: `${state?.bindings.length ?? 0} 条`
+      label: '默认路由验证',
+      value: routeBadge.label,
+      tone: routeBadge.tone
     },
     {
-      label: '快捷指令状态',
-      value: state?.shortcutSync.synced
-        ? `已同步 (${state.shortcutSync.count} 条)`
-        : state?.shortcutSync.lastError
-          ? `同步失败：${state.shortcutSync.lastError}`
-          : '未同步',
-      tone: state?.shortcutSync.synced
-        ? 'success'
-        : state?.shortcutSync.lastError
-          ? 'danger'
-          : 'neutral'
+      label: '群聊回复模式',
+      value:
+        snapshot.settings.groupReplyMode === 'owner-dm'
+          ? '私信回管理员 (owner-dm)'
+          : '群内原地回复 (in-place)'
+    },
+    {
+      label: '进行中请求',
+      value: `${snapshot.pendingBridgeCount} 个`
+    },
+    {
+      label: '内置 MCP 服务',
+      value: snapshot.mcpServer.running
+        ? `运行中 (${mcpUrl})`
+        : snapshot.mcpServer.enabled
+          ? '未运行'
+          : '已禁用'
+    },
+    {
+      label: '最近 MCP 调用',
+      value: snapshot.mcpLastSeenAt ? formatTime(snapshot.mcpLastSeenAt) : '尚未收到 Bot 调用'
+    },
+    {
+      label: '管理员数量',
+      value: `${snapshot.adminAccountsResolved.length} 人`
     }
   ]
 
-  if (state?.focusedWorkspace) {
-    kvItems.push({
-      label: '当前聚焦工作区',
-      value: `${state.focusedWorkspace.displayName}${state.focusedWorkspace.branch ? ` (${state.focusedWorkspace.branch})` : ''}`
-    })
-  }
-
-  const checklist = state?.checklist ?? []
+  const mcpCmd = buildMcpToolCommand(mcpUrl, wizardBotName)
+  const autoCmd = buildAutomationCommand(wizardBotName)
 
   return (
     <Stack gap="md">
-      <TabFeedback tab="overview" />
+      {renderFeedback('overview')}
 
-      <Card title="配置检查清单" description="完成以下项目以启用推推双向控制与通知">
-        {checklist.length === 0 ? (
-          <EmptyState
-            title="暂无检查项"
-            description="等待插件初始化或点击右上角刷新按钮"
-            icon="info"
-          />
-        ) : (
-          <Stack gap="sm">
-            {checklist.map((item, idx) => {
-              const badge = getChecklistBadge(item.status)
-              return (
-                <Stack key={item.id} gap="xs">
-                  {idx > 0 ? <Separator /> : null}
-                  <Row justify="between" align="center" gap="sm">
-                    <Text weight="medium" size="sm">
-                      {item.title}
-                    </Text>
-                    <Badge tone={badge.tone}>{badge.label}</Badge>
-                  </Row>
-                  <Text muted size="xs">
-                    {item.detail}
-                  </Text>
-                </Stack>
-              )
-            })}
-          </Stack>
-        )}
-      </Card>
-
-      <Card title="机器人与连接信息">
-        <KeyValue label="机器人概览" items={kvItems} />
-      </Card>
-
-      <Card title="快捷操作">
-        <Row gap="sm" wrap>
-          {isActiveConnection ? (
+      <Card
+        title="桥接运行概览"
+        description="纯消息桥接 + 内置本地 MCP 服务（无需访问工作区或终端）"
+      >
+        <Stack gap="sm">
+          <KeyValue label="运行状态" items={statusItems} />
+          <Row gap="sm" wrap>
             <Button
               variant="outline"
-              tone="danger"
-              icon="stop"
-              disabled={isBusy}
-              onPress={handleDisconnect}
+              disabled={busy !== null}
+              onPress={() =>
+                void runAction(
+                  'testConnection',
+                  'overview',
+                  () => plugin.request('tuitui.testConnection'),
+                  (res) => ({
+                    tab: 'overview',
+                    tone: res.ok ? 'success' : 'danger',
+                    title: res.ok ? '凭据验证成功' : '凭据验证失败',
+                    message: res.ok
+                      ? `已连通机器人 ${res.bot?.name || res.bot?.appId || ''}`
+                      : res.error || '请检查 AppID、AppSecret 与网络配置。'
+                  })
+                )
+              }
             >
-              断开
+              测试连接
             </Button>
-          ) : (
             <Button
-              variant="solid"
-              tone="accent"
-              icon="play"
-              disabled={isBusy}
-              onPress={handleConnect}
+              variant="outline"
+              disabled={
+                busy !== null ||
+                snapshot.connectionStatus !== 'connected' ||
+                snapshot.adminAccountsResolved.length === 0
+              }
+              onPress={() =>
+                void runAction(
+                  'probeDm',
+                  'overview',
+                  () => plugin.request('tuitui.probeDm', {}),
+                  (res) => ({
+                    tab: 'overview',
+                    tone: res.ok ? 'success' : 'danger',
+                    title: res.ok ? '自检卡已发送' : '发送自检卡失败',
+                    message: res.ok
+                      ? `已发送到 ${res.selfCheck.targetAccount} 私聊，点击「我收到了」即可验证卡片回调往返（不唤醒 Bot）。`
+                      : res.error
+                  })
+                )
+              }
             >
-              连接
+              发送私聊自检卡
             </Button>
-          )}
-          <Button
-            variant="outline"
-            icon="zap"
-            disabled={isBusy}
-            onPress={handleSyncShortcuts}
-          >
-            同步快捷指令
-          </Button>
-          <Button
-            variant="outline"
-            icon="upload"
-            disabled={isBusy}
-            onPress={handlePushCurrentSummary}
-          >
-            推送当前工作区摘要
-          </Button>
-        </Row>
+            <Button
+              variant="ghost"
+              disabled={busy !== null || snapshot.connectionStatus !== 'connected'}
+              onPress={() =>
+                void runAction(
+                  'syncShortcuts',
+                  'overview',
+                  () => plugin.request('tuitui.syncShortcuts'),
+                  (res) => ({
+                    tab: 'overview',
+                    tone: res.ok ? 'success' : 'warning',
+                    title: res.ok ? '快捷指令已同步' : '同步快捷指令失败',
+                    message: res.ok
+                      ? `已同步 ${res.count} 条推推快捷指令。`
+                      : res.error || '同步失败'
+                  })
+                )
+              }
+            >
+              同步快捷指令
+            </Button>
+          </Row>
+          <Row gap="sm" align="center" wrap>
+            <Text muted size="sm">
+              私聊自检状态：
+            </Text>
+            <Badge tone={selfCheckTone}>{selfCheckLabel}</Badge>
+          </Row>
+        </Stack>
+      </Card>
+
+      <Card title="5 步接入检查清单" description="完成以下 5 步即可在推推中使用本机 Orca Bot">
+        <Stack gap="sm">
+          {snapshot.checklist.map((item) => (
+            <Row key={item.id} justify="between" align="start" gap="sm">
+              <Stack gap="xs">
+                <Text weight="medium">{item.title}</Text>
+                <Text size="sm" muted>
+                  {item.detail}
+                </Text>
+              </Stack>
+              <Badge tone={checklistTone(item.status)}>{checklistLabel(item.status)}</Badge>
+            </Row>
+          ))}
+        </Stack>
+      </Card>
+
+      <Card
+        title="Orca Bot 接入向导（一次性终端命令）"
+        description={`已按当前 Bot 名称「${wizardBotName}」与本地 MCP 地址预填；复制执行后把自动化卡片上的 Webhook URL 粘贴到“Bot 路由与绑定”页。`}
+      >
+        <Stack gap="sm">
+          <Text weight="medium" size="sm">
+            Step A：为 Orca Bot 挂载本地 HTTP MCP 回传工具（升级插件无感，无需磁盘路径）
+          </Text>
+          <CodeView label="挂载 MCP 工具命令" language="bash" code={mcpCmd} />
+
+          <Separator />
+
+          <Text weight="medium" size="sm">
+            Step B：创建 webhook.call 自动化（严格对齐 12 个 pick= 字段）并点击卡片上的 Copy URL
+          </Text>
+          <CodeView label="创建 Webhook 自动化命令" language="bash" code={autoCmd} />
+        </Stack>
       </Card>
     </Stack>
   )
 }
 
-function CredentialsTab(props: { state: PluginStateSnapshot | null; isBusy: boolean }) {
-  const { state, isBusy } = props
-  const secretsProtection = read(secretsProtectionAtom)
+// -----------------------------------------------------------------------------
+// Tab 2: Credentials, Access & Discovered Targets
+// -----------------------------------------------------------------------------
+
+function renderCredentialsTab(snapshot: PluginStateSnapshot, busy: string | null) {
   const appId = read(credAppIdAtom)
   const appSecret = read(credAppSecretAtom)
   const apiBaseUrl = read(credApiBaseUrlAtom)
   const wsBaseUrl = read(credWsBaseUrlAtom)
-  const testTargetType = read(testTargetTypeAtom)
-  const testTargetId = read(testTargetIdAtom)
-  const testMessageText = read(testMessageTextAtom)
-
-  const hasAppSecret = state?.hasAppSecret ?? false
-  const adminCount = state?.adminAccountsResolved.length ?? 0
-  const pairing = state?.pairing ?? { active: false }
-
-  const protectionTone: Tone =
-    secretsProtection === 'os-keyring'
-      ? 'success'
-      : secretsProtection === 'unavailable'
-        ? 'danger'
-        : 'neutral'
-
-  const protectionLabel =
-    secretsProtection === 'os-keyring'
-      ? '密钥保护: OS Keyring'
-      : secretsProtection === 'unavailable'
-        ? '密钥保护: 不可用'
-        : '密钥保护: 未知'
+  const editTarget = read(memberEditTargetAtom)
+  const editAccounts = read(memberEditAccountsAtom)
 
   return (
     <Stack gap="md">
-      <TabFeedback tab="credentials" />
+      {renderFeedback('credentials')}
 
-      <Card title="机器人凭据" description="AppSecret 使用 Orca 加密密钥库保存，不会以明文写入设置">
+      <Card
+        title="推推机器人凭据"
+        description="AppSecret 通过 Orca secrets:own 加密存储，永不明文回显。"
+      >
         <Stack gap="sm">
-          <Row gap="xs" wrap align="center">
-            <Badge tone={hasAppSecret ? 'success' : 'warning'}>
-              {hasAppSecret ? 'AppSecret 已保存' : 'AppSecret 未配置'}
-            </Badge>
-            <Badge tone={protectionTone}>{protectionLabel}</Badge>
-          </Row>
-
-          {secretsProtection === 'unavailable' ? (
-            <Callout tone="warning" title="系统密钥保护不可用" icon="warning">
-              当前系统缺少可用 OS Keyring，保存加密 AppSecret 可能会失败。
-            </Callout>
-          ) : null}
-
           <Input
-            label="App ID"
+            label="AppID"
             value={appId}
-            placeholder="请输入推推机器人 AppID"
-            onChange={(value) => {
-              set(credAppIdAtom, value)
-              set(credDirtyAtom, true)
-            }}
+            placeholder="例如 tt_bot_xxxxxxxx"
+            onChange={(val) => set(credAppIdAtom, val)}
           />
           <Input
-            label="App Secret"
+            label={snapshot.hasAppSecret ? 'AppSecret（已加密保存，留空保持不变）' : 'AppSecret'}
             type="password"
             value={appSecret}
-            placeholder="留空则保持已加密保存的密钥不变"
-            onChange={(value) => set(credAppSecretAtom, value)}
+            placeholder="输入新的 AppSecret"
+            onChange={(val) => set(credAppSecretAtom, val)}
           />
           <Input
             label="API Base URL"
             value={apiBaseUrl}
             placeholder={DEFAULT_API_BASE_URL}
-            onChange={(value) => {
-              set(credApiBaseUrlAtom, value)
-              set(credDirtyAtom, true)
-            }}
+            onChange={(val) => set(credApiBaseUrlAtom, val)}
           />
           <Input
-            label="WS Base URL"
+            label="WebSocket Base URL"
             value={wsBaseUrl}
             placeholder={DEFAULT_WS_BASE_URL}
-            onChange={(value) => {
-              set(credWsBaseUrlAtom, value)
-              set(credDirtyAtom, true)
-            }}
+            onChange={(val) => set(credWsBaseUrlAtom, val)}
           />
           <Row gap="sm" wrap>
             <Button
               variant="solid"
               tone="accent"
-              icon="check"
-              disabled={isBusy}
-              onPress={handleSaveCredentials}
+              disabled={busy !== null || !appId.trim()}
+              onPress={() =>
+                void runAction(
+                  'saveCredentials',
+                  'credentials',
+                  () =>
+                    plugin.request('tuitui.saveCredentials', {
+                      appId: appId.trim(),
+                      ...(appSecret.trim() ? { appSecret: appSecret.trim() } : {}),
+                      apiBaseUrl: apiBaseUrl.trim() || DEFAULT_API_BASE_URL,
+                      wsBaseUrl: wsBaseUrl.trim() || DEFAULT_WS_BASE_URL
+                    }),
+                  (next) => {
+                    applySnapshot(next)
+                    set(credAppSecretAtom, '')
+                    return {
+                      tab: 'credentials',
+                      tone: 'success',
+                      title: '凭据已保存',
+                      message: 'AppID 与加密 AppSecret 已更新。'
+                    }
+                  }
+                )
+              }
             >
               保存凭据
             </Button>
             <Button
-              variant="outline"
-              icon="plug"
-              disabled={isBusy}
-              onPress={handleTestConnection}
-            >
-              测试连接
-            </Button>
-          </Row>
-        </Stack>
-      </Card>
-
-      <Card title="管理员认主 (/pair)" description="通过一次性 6 位验证码在推推私聊中完成管理员认领">
-        <Stack gap="sm">
-          <Row gap="sm" align="center" wrap>
-            <Text size="sm">当前已配置管理员：</Text>
-            <Badge tone={adminCount > 0 ? 'success' : 'warning'}>{`${adminCount} 位`}</Badge>
-          </Row>
-
-          {pairing.active && pairing.code ? (
-            <Stack gap="xs">
-              <Callout tone="accent" title="认主码有效中" icon="info">
-                {`在推推私聊机器人发送: /pair ${pairing.code}${pairing.expiresAt ? `（有效期至 ${formatClock(pairing.expiresAt)}）` : ''}`}
-              </Callout>
-              <CodeView code={`/pair ${pairing.code}`} language="text" label="认主指令" />
-            </Stack>
-          ) : (
-            <Text muted size="xs">
-              暂无有效认主码。点击生成后，在推推私聊机器人发送: /pair &lt;code&gt;
-            </Text>
-          )}
-
-          <Row gap="sm" wrap>
-            <Button
-              variant="solid"
-              tone="accent"
-              icon="add"
-              disabled={isBusy}
-              onPress={handleGeneratePairCode}
-            >
-              生成 6 位认主码
-            </Button>
-            <Button
-              variant="outline"
-              tone="danger"
-              icon="close"
-              disabled={isBusy || !pairing.active}
-              onPress={handleClearPairCode}
-            >
-              撤销认主码
-            </Button>
-          </Row>
-        </Stack>
-      </Card>
-
-      <Card title="测试消息发送" description="向推推私聊账号或群组发送一条测试消息">
-        <Stack gap="sm">
-          <Select
-            label="目标类型"
-            value={testTargetType}
-            options={TEST_TARGET_OPTIONS}
-            onChange={(value) =>
-              set(testTargetTypeAtom, value === 'group' ? 'group' : 'account')
-            }
-          />
-          <Input
-            label={testTargetType === 'group' ? '目标群组 ID' : '目标账号 ID'}
-            value={testTargetId}
-            placeholder={testTargetType === 'group' ? '输入 group_id' : '输入 account'}
-            onChange={(value) => set(testTargetIdAtom, value)}
-          />
-          <Input
-            label="消息内容"
-            value={testMessageText}
-            placeholder="留空发送默认测试文本"
-            onChange={(value) => set(testMessageTextAtom, value)}
-          />
-          <Row gap="sm">
-            <Button
-              variant="outline"
-              icon="upload"
-              disabled={isBusy || !testTargetId.trim()}
-              onPress={handleSendTestMessage}
-            >
-              发送测试消息
-            </Button>
-          </Row>
-        </Stack>
-      </Card>
-    </Stack>
-  )
-}
-
-function BindingsTab(props: { state: PluginStateSnapshot | null; isBusy: boolean }) {
-  const { state, isBusy } = props
-  const workspaces = read(workspacesAtom)
-  const bindings: readonly ConversationBinding[] = state?.bindings ?? []
-  const botRoutes: readonly OrcaBotRouteMeta[] = state?.botRoutes ?? []
-
-  const selectedBindingKeys = read(selectedBindingKeysAtom)
-  const bindingEditId = read(bindingEditIdAtom)
-  const bindingKind = read(bindingKindAtom)
-  const bindingTargetId = read(bindingTargetIdAtom)
-  const bindingTeamId = read(bindingTeamIdAtom)
-  const bindingLabel = read(bindingLabelAtom)
-  const bindingMode = read(bindingModeAtom)
-  const bindingWorkspaceId = read(bindingWorkspaceIdAtom)
-  const bindingWorkspaceManual = read(bindingWorkspaceManualAtom)
-  const bindingDefaultAgent = read(bindingDefaultAgentAtom)
-  const bindingBotName = read(bindingBotNameAtom)
-  const bindingBotNameManual = read(bindingBotNameManualAtom)
-  const bindingNotifyBlocked = read(bindingNotifyBlockedAtom)
-  const bindingNotifyDone = read(bindingNotifyDoneAtom)
-  const bindingAutoReplyTeamsPost = read(bindingAutoReplyTeamsPostAtom)
-
-  const botRouteName = read(botRouteNameAtom)
-  const botRouteWebhookUrl = read(botRouteWebhookUrlAtom)
-  const botRouteDescription = read(botRouteDescriptionAtom)
-  const botRouteEnabled = read(botRouteEnabledAtom)
-  const botRouteEditing = read(botRouteEditingAtom)
-
-  const bindingRows: TableRow[] = bindings.map((b) => ({
-    key: b.id,
-    cells: {
-      kind: getKindLabel(b.kind),
-      labelTarget:
-        b.label && b.label !== b.targetId
-          ? `${b.label} (${b.teamId ? `${b.teamId}:` : ''}${b.targetId})`
-          : `${b.teamId ? `${b.teamId}:` : ''}${b.targetId}`,
-      mode: b.mode === 'orca-bot' ? 'Orca Bot' : 'Workspace',
-      target:
-        b.mode === 'orca-bot'
-          ? b.botName || '-'
-          : `${b.workspaceName || b.workspaceId || '-'}${b.defaultAgent ? ` [${b.defaultAgent}]` : ''}`,
-      notifyStates: formatNotifyStates(b.notifyStates)
-    }
-  }))
-
-  const workspaceSelectOptions = [
-    ...workspaces.map((ws) => ({
-      value: ws.id,
-      label: `${ws.name}${ws.branch ? ` (${ws.branch})` : ''}`
-    })),
-    { value: MANUAL_OPTION, label: '手动输入工作区 ID...' }
-  ]
-
-  const resolvedWorkspaceSelectValue =
-    workspaces.length === 0
-      ? MANUAL_OPTION
-      : bindingWorkspaceId || workspaces[0].id
-
-  const botSelectOptions = [
-    ...botRoutes.map((route) => ({
-      value: route.name,
-      label: `${route.name}${route.enabled ? '' : ' (已禁用)'}`
-    })),
-    { value: MANUAL_OPTION, label: '手动输入 Bot 名称...' }
-  ]
-
-  const resolvedBotSelectValue =
-    botRoutes.length === 0
-      ? MANUAL_OPTION
-      : bindingBotName || botRoutes[0].name
-
-  const mcpUrl = state?.mcpServer.url || DEFAULT_MCP_URL
-  const sampleBotName = botRouteName.trim() || botRoutes[0]?.name || '<BotName>'
-  const botToolsCmd = `orca bot tools add ${mcpUrl} --name tuitui-bot --bot ${sampleBotName}`
-
-  return (
-    <Stack gap="md">
-      <TabFeedback tab="bindings" />
-
-      <Card title="活跃会话绑定" description="选中绑定可编辑或删除；双击行可快速载入编辑表单">
-        <Stack gap="sm">
-          {bindings.length === 0 ? (
-            <EmptyState
-              title="暂无会话绑定"
-              description="在下方新增推推私聊、群聊或 Teams 频道绑定"
-              icon="link"
-            />
-          ) : (
-            <Table
-              label="活跃绑定列表"
-              columns={BINDING_COLUMNS}
-              rows={bindingRows}
-              selectionMode="single"
-              selected={selectedBindingKeys}
-              maxHeight="md"
-              onSelectionChange={(sel) => set(selectedBindingKeysAtom, sel.keys)}
-              onRowAction={(row) => loadBindingIntoForm(row.key)}
-            />
-          )}
-
-          <Row gap="sm" wrap>
-            <Button
-              variant="outline"
-              size="sm"
-              icon="edit"
-              disabled={isBusy || selectedBindingKeys.length === 0}
+              variant="ghost"
+              disabled={busy !== null}
               onPress={() => {
-                if (selectedBindingKeys[0]) loadBindingIntoForm(selectedBindingKeys[0])
+                hydrateCredentialFields(snapshot, true)
+                set(credAppSecretAtom, '')
               }}
             >
-              编辑选中
-            </Button>
-            <Button
-              variant="outline"
-              tone="danger"
-              size="sm"
-              icon="delete"
-              disabled={isBusy || selectedBindingKeys.length === 0}
-              onPress={handleRemoveSelectedBinding}
-            >
-              删除选中绑定
+              重置为当前已保存值
             </Button>
           </Row>
         </Stack>
       </Card>
 
       <Card
-        title={bindingEditId ? '更新会话绑定' : '新增 / 更新会话绑定'}
-        description="将推推会话路由到指定 Orca 工作区或 Orca Bot"
+        title="管理员认主 (/pair)"
+        description="生成 6 位一次性配对码（10 分钟有效，输错 5 次作废），在推推私聊机器人发送 /pair <码> 认领管理员。"
       >
         <Stack gap="sm">
-          <Select
-            label="会话类型"
-            value={bindingKind}
-            options={KIND_OPTIONS}
-            onChange={(value) => set(bindingKindAtom, value as ConversationKind)}
-          />
+          <Row gap="sm" align="center" wrap>
+            <Text size="sm" muted>
+              当前管理员：
+            </Text>
+            {snapshot.adminAccountsResolved.length > 0 ? (
+              snapshot.adminAccountsResolved.map((acct) => (
+                <Badge key={acct} tone="accent">
+                  {acct}
+                </Badge>
+              ))
+            ) : (
+              <Badge tone="warning">尚未配置</Badge>
+            )}
+          </Row>
 
-          <Input
-            label={
-              bindingKind === 'direct'
-                ? '目标账号 ID (account)'
-                : bindingKind === 'group'
-                  ? '目标群组 ID (group_id)'
-                  : '目标频道 ID (channel_id)'
-            }
-            value={bindingTargetId}
-            placeholder={
-              bindingKind === 'direct'
-                ? '例如 alice'
-                : bindingKind === 'group'
-                  ? '例如 group_12345'
-                  : '例如 channel_67890'
-            }
-            onChange={(value) => set(bindingTargetIdAtom, value)}
-          />
-
-          {bindingKind === 'channel' ? (
-            <Input
-              label="Teams Team ID (teamId)"
-              value={bindingTeamId}
-              placeholder="输入 Teams teamId"
-              onChange={(value) => set(bindingTeamIdAtom, value)}
-            />
-          ) : null}
-
-          <Input
-            label="显示标签"
-            value={bindingLabel}
-            placeholder="自定义备注名称（留空默认使用目标 ID）"
-            onChange={(value) => set(bindingLabelAtom, value)}
-          />
-
-          <Select
-            label="路由模式"
-            value={bindingMode}
-            options={ROUTE_MODE_OPTIONS}
-            onChange={(value) => set(bindingModeAtom, value as RouteMode)}
-          />
-
-          {bindingMode === 'workspace' ? (
-            <Stack gap="sm">
-              <Select
-                label="目标工作区"
-                value={resolvedWorkspaceSelectValue}
-                options={workspaceSelectOptions}
-                onChange={(value) => set(bindingWorkspaceIdAtom, value)}
-              />
-              {resolvedWorkspaceSelectValue === MANUAL_OPTION ? (
-                <Input
-                  label="手动输入工作区 ID"
-                  value={bindingWorkspaceManual}
-                  placeholder="输入 Orca workspaceId"
-                  onChange={(value) => set(bindingWorkspaceManualAtom, value)}
-                />
-              ) : null}
-              <Select
-                label="默认 Agent"
-                value={bindingDefaultAgent}
-                options={AGENT_OPTIONS}
-                onChange={(value) => set(bindingDefaultAgentAtom, value)}
-              />
+          {snapshot.pairing.active && snapshot.pairing.code ? (
+            <Stack gap="xs">
+              <Callout tone="accent" title="一次性认主配对码已生成">
+                <Text size="sm">
+                  有效期至 {formatTime(snapshot.pairing.expiresAt)}，仅限单聊私信发送。
+                </Text>
+              </Callout>
+              <CodeView label="认主指令" language="text" code={`/pair ${snapshot.pairing.code}`} />
             </Stack>
-          ) : (
-            <Stack gap="sm">
-              {botRoutes.length > 0 ? (
-                <Select
-                  label="选择 Orca Bot"
-                  value={resolvedBotSelectValue}
-                  options={botSelectOptions}
-                  onChange={(value) => set(bindingBotNameAtom, value)}
-                />
-              ) : null}
-              {botRoutes.length === 0 || resolvedBotSelectValue === MANUAL_OPTION ? (
-                <Input
-                  label="Orca Bot 名称"
-                  value={bindingBotNameManual}
-                  placeholder="输入 Orca Bot 名称"
-                  onChange={(value) => set(bindingBotNameManualAtom, value)}
-                />
-              ) : null}
-            </Stack>
-          )}
-
-          <Switch
-            label="Agent 阻塞 / 等待输入时推送通知 (notifyBlocked)"
-            checked={bindingNotifyBlocked}
-            onChange={(checked) => set(bindingNotifyBlockedAtom, checked)}
-          />
-          <Switch
-            label="Agent 完成任务时推送通知 (notifyDone)"
-            checked={bindingNotifyDone}
-            onChange={(checked) => set(bindingNotifyDoneAtom, checked)}
-          />
-          {bindingKind === 'channel' ? (
-            <Switch
-              label="自动回复 Teams 帖子并维护线程 (autoReplyTeamsPost)"
-              checked={bindingAutoReplyTeamsPost}
-              onChange={(checked) => set(bindingAutoReplyTeamsPostAtom, checked)}
-            />
           ) : null}
 
           <Row gap="sm" wrap>
             <Button
               variant="solid"
               tone="accent"
-              icon="check"
-              disabled={isBusy}
-              onPress={handleSaveBinding}
+              disabled={busy !== null}
+              onPress={() =>
+                void runAction(
+                  'generatePairCode',
+                  'credentials',
+                  () => plugin.request('tuitui.generatePairCode'),
+                  (pairing) => ({
+                    tab: 'credentials',
+                    tone: 'accent',
+                    title: '已生成配对码',
+                    message: pairing.code ? `请在推推私聊发送 /pair ${pairing.code}` : '生成失败'
+                  })
+                )
+              }
             >
-              保存绑定
+              生成 6 位配对码
             </Button>
-            {bindingEditId ? (
-              <Button variant="ghost" disabled={isBusy} onPress={resetBindingForm}>
+            {snapshot.pairing.active ? (
+              <Button
+                variant="outline"
+                tone="danger"
+                disabled={busy !== null}
+                onPress={() =>
+                  void runAction('clearPairCode', 'credentials', () =>
+                    plugin.request('tuitui.clearPairCode')
+                  )
+                }
+              >
+                立即作废
+              </Button>
+            ) : null}
+          </Row>
+        </Stack>
+      </Card>
+
+      <Card
+        title="群聊隐私与访问策略"
+        description="控制群聊 / Teams 频道回复去向，以及非白名单群和群成员只读提问开关。"
+      >
+        <Stack gap="sm">
+          <Select
+            label="群聊 / 频道回复模式"
+            value={snapshot.settings.groupReplyMode}
+            options={GROUP_REPLY_MODE_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
+            onChange={(val) =>
+              void runAction(
+                'setGroupReplyMode',
+                'credentials',
+                () =>
+                  plugin.request('tuitui.setGroupReplyMode', {
+                    mode: val === 'owner-dm' ? 'owner-dm' : 'in-place'
+                  }),
+                (next) => {
+                  applySnapshot(next)
+                  return {
+                    tab: 'credentials',
+                    tone: 'success',
+                    title: '回复模式已更新',
+                    message:
+                      val === 'owner-dm'
+                        ? '已切换为私密模式：管理员在群/频道 @ 机器人时零公开痕迹，结果通过 priv_ 句柄私信回传。'
+                        : '已切换为原地回复模式 (in-place)。'
+                  }
+                }
+              )
+            }
+          />
+
+          <Switch
+            label="允许管理员在非白名单群 / 频道单次 @ 机器人（unl_）"
+            checked={snapshot.settings.allowOwnerInUnlistedGroups}
+            onChange={(checked) =>
+              void runAction(
+                'setOwnerUnlistedGroupAccess',
+                'credentials',
+                () =>
+                  plugin.request('tuitui.setOwnerUnlistedGroupAccess', {
+                    enabled: checked
+                  }),
+                (next) => {
+                  applySnapshot(next)
+                  return {
+                    tab: 'credentials',
+                    tone: 'success',
+                    title: checked ? '已开启非白名单群单次 @' : '已关闭非白名单群单次 @',
+                    message: checked
+                      ? '管理员可在任意群/频道 @ 机器人获得单次答复，不会自动加入白名单，且禁止主动推送/决策卡。'
+                      : '已立即撤销所有在途的非白名单群请求。'
+                  }
+                }
+              )
+            }
+          />
+
+          <Separator />
+
+          <Heading level={3}>白名单群 / Teams 频道的群成员只读提问（NON-OWNER, READ-ONLY）</Heading>
+          {snapshot.settings.groupReplyMode === 'owner-dm' ? (
+            <Callout tone="warning" title="owner-dm 模式下已暂停群成员只读提问">
+              <Text size="sm">
+                仅当群聊回复模式为「群内原地回复 (in-place)」且已配置管理员时，群成员只读提问才会生效。
+              </Text>
+            </Callout>
+          ) : null}
+
+          {snapshot.allowedTargets.length === 0 ? (
+            <Text size="sm" muted>
+              当前白名单中没有群聊或 Teams 频道。你可以直接在群/频道里 @ 机器人一次，然后在下方「发现的群 / 频道」一键加入白名单。
+            </Text>
+          ) : (
+            <Stack gap="sm">
+              {snapshot.allowedTargets.map((target) => (
+                <Card
+                  key={`${target.kind}:${target.id}`}
+                  title={`${target.kind === 'group' ? '群聊' : 'Teams 频道'} · ${target.name || target.id}`}
+                  description={`ID: ${target.id}`}
+                >
+                  <Stack gap="xs">
+                    <Row justify="between" align="center" wrap>
+                      <Switch
+                        label="对整群 / 全频道成员开放只读 @ 提问"
+                        checked={target.allowAllMembers}
+                        disabled={busy !== null}
+                        onChange={(checked) =>
+                          void runAction(
+                            `member-all-${target.id}`,
+                            'credentials',
+                            () =>
+                              plugin.request('tuitui.setGroupMemberAccess', {
+                                targetId: target.id,
+                                enabled: checked
+                              }),
+                            (next) => {
+                              applySnapshot(next)
+                              return {
+                                tab: 'credentials',
+                                tone: 'success',
+                                title: '成员只读权限已更新',
+                                message: `${target.name || target.id} ${checked ? '已对全员开放只读提问' : '已关闭全员只读提问'}。`
+                              }
+                            }
+                          )
+                        }
+                      />
+                      <Button
+                        variant="ghost"
+                        disabled={busy !== null}
+                        onPress={() => {
+                          set(memberEditTargetAtom, target.id)
+                          set(memberEditAccountsAtom, target.allowedMembers.join(', '))
+                        }}
+                      >
+                        {target.allowedMemberCount > 0
+                          ? `按人白名单 (${target.allowedMemberCount})`
+                          : '设置按人白名单'}
+                      </Button>
+                    </Row>
+
+                    {editTarget === target.id ? (
+                      <Stack gap="xs">
+                        <Input
+                          label="允许只读提问的成员账号（逗号或换行分隔，留空清空；保存时自动关闭整群全员开关）"
+                          value={editAccounts}
+                          placeholder="alice, bob"
+                          onChange={(val) => set(memberEditAccountsAtom, val)}
+                        />
+                        <Row gap="sm">
+                          <Button
+                            variant="solid"
+                            tone="accent"
+                            disabled={busy !== null}
+                            onPress={() =>
+                              void runAction(
+                                `member-list-${target.id}`,
+                                'credentials',
+                                () =>
+                                  plugin.request('tuitui.setGroupMemberAllowlist', {
+                                    targetId: target.id,
+                                    accounts: editAccounts
+                                      .split(/[,;\r\n]+/)
+                                      .map((s) => s.trim())
+                                      .filter(Boolean)
+                                  }),
+                                (next) => {
+                                  applySnapshot(next)
+                                  set(memberEditTargetAtom, '')
+                                  set(memberEditAccountsAtom, '')
+                                  return {
+                                    tab: 'credentials',
+                                    tone: 'success',
+                                    title: '按人白名单已保存',
+                                    message: '已收窄成员只读权限并撤销不在名单内的在途请求。'
+                                  }
+                                }
+                              )
+                            }
+                          >
+                            保存按人白名单
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            onPress={() => {
+                              set(memberEditTargetAtom, '')
+                              set(memberEditAccountsAtom, '')
+                            }}
+                          >
+                            取消
+                          </Button>
+                        </Row>
+                      </Stack>
+                    ) : null}
+                  </Stack>
+                </Card>
+              ))}
+            </Stack>
+          )}
+        </Stack>
+      </Card>
+
+      <Card
+        title={`发现的群 / Teams 频道 (${snapshot.discoveredTargets.length})`}
+        description="把机器人拉进群或 Teams 频道并 @ 机器人一次，此处会自动列出（仅记 ID、名称与次数，不存消息正文与发言人），一键加入白名单。"
+      >
+        {snapshot.discoveredTargets.length === 0 ? (
+          <EmptyState
+            title="暂无新发现的群或频道"
+            description="在未加白名单的群聊或 Teams 频道中 @ 机器人一次后，会出现在这里。"
+          />
+        ) : (
+          <Stack gap="sm">
+            {snapshot.discoveredTargets.map((item) => (
+              <Row key={item.id} justify="between" align="center" gap="sm" wrap>
+                <Stack gap="xs">
+                  <Row gap="xs" align="center" wrap>
+                    <Badge tone="neutral">
+                      {item.kind === 'group' ? '群聊' : 'Teams 频道'}
+                    </Badge>
+                    <Text weight="medium">{item.name || item.targetId}</Text>
+                    {item.adminMentioned ? <Badge tone="accent">管理员 @过</Badge> : null}
+                  </Row>
+                  <Text size="sm" muted>
+                    ID: {item.teamId ? `${item.teamId}:${item.targetId}` : item.targetId} · 提及{' '}
+                    {item.mentions} 次 · 最近 {formatTime(item.lastSeenAt)}
+                  </Text>
+                </Stack>
+                <Row gap="xs">
+                  <Button
+                    variant="solid"
+                    tone="accent"
+                    disabled={busy !== null}
+                    onPress={() =>
+                      void runAction(
+                        `allow-${item.id}`,
+                        'credentials',
+                        () => plugin.request('tuitui.allowDiscoveredTarget', { id: item.id }),
+                        (next) => {
+                          applySnapshot(next)
+                          return {
+                            tab: 'credentials',
+                            tone: 'success',
+                            title: '已加入白名单',
+                            message: `${item.name || item.targetId} 已加入白名单。`
+                          }
+                        }
+                      )
+                    }
+                  >
+                    加入白名单
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    disabled={busy !== null}
+                    onPress={() =>
+                      void runAction(
+                        `dismiss-${item.id}`,
+                        'credentials',
+                        () => plugin.request('tuitui.dismissDiscoveredTarget', { id: item.id }),
+                        (next) => {
+                          applySnapshot(next)
+                        }
+                      )
+                    }
+                  >
+                    忽略
+                  </Button>
+                </Row>
+              </Row>
+            ))}
+          </Stack>
+        )}
+      </Card>
+
+      <Card title="发送测试消息" description="快速验证推推下行通道是否畅通">
+        <Stack gap="sm">
+          <Select
+            label="目标类型"
+            value={read(testTargetTypeAtom)}
+            options={TEST_TARGET_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
+            onChange={(val) => set(testTargetTypeAtom, val === 'group' ? 'group' : 'account')}
+          />
+          <Input
+            label="目标账号或群 ID"
+            value={read(testTargetIdAtom)}
+            placeholder="例如 alice 或 group_123"
+            onChange={(val) => set(testTargetIdAtom, val)}
+          />
+          <Input
+            label="测试文本（可选）"
+            value={read(testMessageTextAtom)}
+            placeholder="留空发送默认连通性测试文本"
+            onChange={(val) => set(testMessageTextAtom, val)}
+          />
+          <Button
+            variant="outline"
+            disabled={
+              busy !== null ||
+              snapshot.connectionStatus !== 'connected' ||
+              !read(testTargetIdAtom).trim()
+            }
+            onPress={() =>
+              void runAction(
+                'sendTestMessage',
+                'credentials',
+                () =>
+                  plugin.request('tuitui.sendTestMessage', {
+                    targetType: read(testTargetTypeAtom),
+                    targetId: read(testTargetIdAtom).trim(),
+                    text: read(testMessageTextAtom).trim() || undefined
+                  }),
+                (res) => ({
+                  tab: 'credentials',
+                  tone: res.ok ? 'success' : 'danger',
+                  title: res.ok ? '测试消息已发送' : '发送失败',
+                  message: res.ok ? '推推下行发送正常。' : res.error || '发送失败'
+                })
+              )
+            }
+          >
+            发送测试消息
+          </Button>
+        </Stack>
+      </Card>
+    </Stack>
+  )
+}
+
+// -----------------------------------------------------------------------------
+// Tab 3: Bot Routes & Conversation Bindings
+// -----------------------------------------------------------------------------
+
+function renderBindingsTab(snapshot: PluginStateSnapshot, busy: string | null) {
+  const routeName = read(routeNameAtom)
+  const routeWebhook = read(routeWebhookAtom)
+  const routeDesc = read(routeDescAtom)
+  const routeEnabled = read(routeEnabledAtom)
+  const routeSetDefault = read(routeSetDefaultAtom)
+  const selectedRoute = read(selectedRouteNameAtom)
+
+  const routeRows: TableRow[] = snapshot.botRoutes.map((route) => {
+    const badge = getRouteVerificationDisplay(route)
+    const displayName = route.isDefault ? `★ ${route.name}` : route.name
+    return {
+      key: route.name,
+      cells: {
+        name: displayName,
+        status: badge.label,
+        enabled: route.enabled ? '启用' : '禁用',
+        webhook: route.webhookPreview || '****'
+      }
+    }
+  })
+
+  const bindingRows: TableRow[] = snapshot.bindings.map((b) => ({
+    key: b.id,
+    cells: {
+      kind: kindLabel(b.kind),
+      labelTarget: b.label !== b.targetId ? `${b.label} (${b.targetId})` : b.targetId,
+      botName: b.botName
+    }
+  }))
+
+  const botSelectOptions = snapshot.botRoutes.map((r) => ({
+    value: r.name,
+    label: `${r.name}${r.isDefault ? ' ★' : ''}${r.enabled ? '' : ' (已禁用)'}`
+  }))
+
+  const bindingKind = read(bindingKindAtom)
+  const bindingTargetId = read(bindingTargetIdAtom)
+  const bindingTeamId = read(bindingTeamIdAtom)
+  const bindingLabel = read(bindingLabelAtom)
+  const bindingBotName = read(bindingBotNameAtom)
+  const bindingAutoReplyTeams = read(bindingAutoReplyTeamsAtom)
+  const selectedBindingId = read(selectedBindingIdAtom)
+
+  return (
+    <Stack gap="md">
+      {renderFeedback('bindings')}
+
+      <Card
+        title={`Orca Bot Webhook 路由 (${snapshot.botRoutes.length})`}
+        description="Webhook URL 加密存入 Orca secrets:own。支持 /<BotName> 显式路由与默认 Bot 路由（带 ★）。"
+      >
+        <Stack gap="sm">
+          {routeRows.length === 0 ? (
+            <EmptyState
+              title="尚未配置 Orca Bot 路由"
+              description="在下方填写 Bot 名称并粘贴 Orca webhook.call 自动化卡片上的 URL。"
+            />
+          ) : (
+            <Table
+              label="Orca Bot 路由列表"
+              columns={[...ROUTE_COLUMNS]}
+              rows={routeRows}
+              selectionMode="single"
+              selected={selectedRoute ? [selectedRoute] : []}
+              onSelectionChange={({ keys }) => {
+                const picked = keys[0]
+                if (!picked) {
+                  resetRouteForm()
+                  return
+                }
+                const found = snapshot.botRoutes.find((r) => r.name === picked)
+                if (found) selectRouteForEdit(found)
+              }}
+            />
+          )}
+
+          <Separator />
+
+          <Input
+            label="Bot 路由名称（支持 /<BotName> 触发）"
+            value={routeName}
+            placeholder="例如 MyBot、Coder、Reviewer"
+            onChange={(val) => set(routeNameAtom, val)}
+          />
+          <Input
+            label={selectedRoute ? 'Webhook URL（留空保持当前已保存地址）' : 'Webhook URL'}
+            value={routeWebhook}
+            placeholder="粘贴 Orca 自动化卡片 Copy URL 的地址 (https://...)"
+            onChange={(val) => set(routeWebhookAtom, val)}
+          />
+          <Input
+            label="备注说明（可选）"
+            value={routeDesc}
+            placeholder="例如：代码评审与日常问答"
+            onChange={(val) => set(routeDescAtom, val)}
+          />
+          <Row gap="md" wrap>
+            <Switch
+              label="启用该路由"
+              checked={routeEnabled}
+              onChange={(val) => set(routeEnabledAtom, val)}
+            />
+            <Switch
+              label="设为默认 Bot"
+              checked={routeSetDefault}
+              onChange={(val) => set(routeSetDefaultAtom, val)}
+            />
+          </Row>
+          <Row gap="sm" wrap>
+            <Button
+              variant="solid"
+              tone="accent"
+              disabled={busy !== null || !routeName.trim() || (!selectedRoute && !routeWebhook.trim())}
+              onPress={() =>
+                void runAction(
+                  'upsertBotRoute',
+                  'bindings',
+                  () =>
+                    plugin.request('tuitui.upsertBotRoute', {
+                      name: routeName.trim(),
+                      webhookUrl: routeWebhook.trim() || undefined,
+                      description: routeDesc.trim() || undefined,
+                      enabled: routeEnabled,
+                      setDefault: routeSetDefault
+                    }),
+                  () => {
+                    const savedName = routeName.trim()
+                    resetRouteForm()
+                    return {
+                      tab: 'bindings',
+                      tone: 'success',
+                      title: 'Bot 路由已保存',
+                      message: `路由 ${savedName} 已保存（Webhook URL 已加密存储）。`
+                    }
+                  }
+                )
+              }
+            >
+              {selectedRoute ? '更新 Bot 路由' : '添加 Bot 路由'}
+            </Button>
+            {selectedRoute ? (
+              <Button
+                variant="outline"
+                tone="danger"
+                disabled={busy !== null}
+                onPress={() =>
+                  void runAction(
+                    'removeBotRoute',
+                    'bindings',
+                    () => plugin.request('tuitui.removeBotRoute', { name: selectedRoute }),
+                    () => {
+                      const removed = selectedRoute
+                      resetRouteForm()
+                      return {
+                        tab: 'bindings',
+                        tone: 'warning',
+                        title: '路由已删除',
+                        message: `已移除 Bot 路由 ${removed}。`
+                      }
+                    }
+                  )
+                }
+              >
+                删除路由
+              </Button>
+            ) : null}
+            {selectedRoute ? (
+              <Button variant="ghost" onPress={() => resetRouteForm()}>
                 取消编辑
               </Button>
             ) : null}
@@ -1458,283 +1186,391 @@ function BindingsTab(props: { state: PluginStateSnapshot | null; isBusy: boolean
       </Card>
 
       <Card
-        title="Orca Bot Webhook 路由"
-        description="管理 Orca Bot 桥接路由，Webhook URL 加密保存在 Orca Secrets 中"
+        title={`会话与频道绑定 (${snapshot.bindings.length})`}
+        description="可选：为特定私聊、群聊或 Teams 频道固定一个专属 Orca Bot（未绑定时自动走默认 Bot）。"
       >
         <Stack gap="sm">
-          {botRoutes.length === 0 ? (
-            <Text muted size="xs">
-              暂未配置 Orca Bot Webhook 路由。
+          {bindingRows.length === 0 ? (
+            <Text size="sm" muted>
+              当前暂无专属会话绑定；消息将自动路由到默认 Bot 或 /{'<BotName>'} 指定的 Bot。
             </Text>
           ) : (
-            <Stack gap="xs">
-              {botRoutes.map((route, idx) => (
-                <Stack key={route.name} gap="xs">
-                  {idx > 0 ? <Separator /> : null}
-                  <Row justify="between" align="center" gap="sm">
-                    <Row gap="xs" align="center" wrap>
-                      <Text weight="semibold" size="sm">
-                        {route.name}
-                      </Text>
-                      <Badge tone={route.enabled ? 'success' : 'neutral'}>
-                        {route.enabled ? '已启用' : '已禁用'}
-                      </Badge>
-                    </Row>
-                    <Row gap="xs">
-                      <IconButton
-                        icon="edit"
-                        label={`编辑 ${route.name}`}
-                        variant="ghost"
-                        size="xs"
-                        disabled={isBusy}
-                        onPress={() => loadBotRouteIntoForm(route)}
-                      />
-                      <IconButton
-                        icon="delete"
-                        label={`删除 ${route.name}`}
-                        variant="ghost"
-                        tone="danger"
-                        size="xs"
-                        disabled={isBusy}
-                        onPress={() => handleRemoveBotRoute(route.name)}
-                      />
-                    </Row>
-                  </Row>
-                  <Text muted size="xs">
-                    {`Webhook: ${route.webhookPreview}${route.description ? ` · ${route.description}` : ''}`}
-                  </Text>
-                </Stack>
-              ))}
-            </Stack>
+            <Table
+              label="活跃绑定列表"
+              columns={[...BINDING_COLUMNS]}
+              rows={bindingRows}
+              selectionMode="single"
+              selected={selectedBindingId ? [selectedBindingId] : []}
+              onSelectionChange={({ keys }) => {
+                const picked = keys[0]
+                if (!picked) {
+                  resetBindingForm(snapshot.settings.defaultBotName)
+                  return
+                }
+                const found = snapshot.bindings.find((b) => b.id === picked)
+                if (found) selectBindingForEdit(found)
+              }}
+            />
           )}
 
           <Separator />
 
-          <Input
-            label="Orca Bot 名称"
-            value={botRouteName}
-            placeholder="例如 release-bot"
-            onChange={(value) => set(botRouteNameAtom, value)}
+          <Select
+            label="会话类型"
+            value={bindingKind}
+            options={KIND_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
+            onChange={(val) => set(bindingKindAtom, val as ConversationKind)}
           />
+          {bindingKind === 'channel' ? (
+            <Input
+              label="Teams Team ID"
+              value={bindingTeamId}
+              placeholder="例如 team_xxxx"
+              onChange={(val) => set(bindingTeamIdAtom, val)}
+            />
+          ) : null}
           <Input
-            label="Webhook URL"
-            type="password"
-            value={botRouteWebhookUrl}
-            placeholder={
-              botRouteEditing
-                ? '留空则保持已加密保存的 Webhook URL 不变'
-                : '请输入 Orca Bot Webhook URL'
+            label={
+              bindingKind === 'direct'
+                ? '用户账号 (Account)'
+                : bindingKind === 'group'
+                  ? '群 ID (groupId)'
+                  : 'Teams Channel ID'
             }
-            onChange={(value) => set(botRouteWebhookUrlAtom, value)}
+            value={bindingTargetId}
+            placeholder="输入目标 ID"
+            onChange={(val) => set(bindingTargetIdAtom, val)}
           />
           <Input
-            label="路由说明"
-            value={botRouteDescription}
-            placeholder="可选，备注此 Bot 的用途"
-            onChange={(value) => set(botRouteDescriptionAtom, value)}
+            label="显示名称（可选）"
+            value={bindingLabel}
+            placeholder="便于识别的备注名"
+            onChange={(val) => set(bindingLabelAtom, val)}
           />
-          <Switch
-            label="启用该 Orca Bot 路由"
-            checked={botRouteEnabled}
-            onChange={(checked) => set(botRouteEnabledAtom, checked)}
-          />
+          {botSelectOptions.length > 0 ? (
+            <Select
+              label="目标 Orca Bot"
+              value={bindingBotName || botSelectOptions[0].value}
+              options={botSelectOptions}
+              onChange={(val) => set(bindingBotNameAtom, val)}
+            />
+          ) : (
+            <Input
+              label="目标 Orca Bot 名称"
+              value={bindingBotName}
+              placeholder="请先在上方添加 Bot 路由"
+              onChange={(val) => set(bindingBotNameAtom, val)}
+            />
+          )}
+          {bindingKind === 'channel' ? (
+            <Switch
+              label="Teams 频道 @ 提及自动转发给该 Bot"
+              checked={bindingAutoReplyTeams}
+              onChange={(val) => set(bindingAutoReplyTeamsAtom, val)}
+            />
+          ) : null}
 
           <Row gap="sm" wrap>
             <Button
               variant="solid"
               tone="accent"
-              icon="add"
-              disabled={isBusy || !botRouteName.trim()}
-              onPress={handleSaveBotRoute}
+              disabled={
+                busy !== null ||
+                !bindingTargetId.trim() ||
+                !(bindingBotName.trim() || botSelectOptions[0]?.value)
+              }
+              onPress={() => {
+                const chosenBot = bindingBotName.trim() || botSelectOptions[0]?.value || ''
+                void runAction(
+                  'upsertBinding',
+                  'bindings',
+                  () =>
+                    plugin.request('tuitui.upsertBinding', {
+                      ...(read(bindingEditIdAtom) ? { id: read(bindingEditIdAtom) } : {}),
+                      kind: bindingKind,
+                      targetId: bindingTargetId.trim(),
+                      ...(bindingKind === 'channel' && bindingTeamId.trim()
+                        ? { teamId: bindingTeamId.trim() }
+                        : {}),
+                      label: bindingLabel.trim() || bindingTargetId.trim(),
+                      botName: chosenBot,
+                      ...(bindingKind === 'channel'
+                        ? { autoReplyTeamsPost: bindingAutoReplyTeams }
+                        : {})
+                    }),
+                  () => {
+                    resetBindingForm(snapshot.settings.defaultBotName)
+                    return {
+                      tab: 'bindings',
+                      tone: 'success',
+                      title: '绑定已保存',
+                      message: `已绑定到 Bot ${chosenBot}。`
+                    }
+                  }
+                )
+              }}
             >
-              {botRouteEditing ? '更新 Bot 路由' : '保存 Bot 路由'}
+              {selectedBindingId ? '更新绑定' : '保存绑定'}
             </Button>
-            {botRouteEditing ? (
-              <Button variant="ghost" disabled={isBusy} onPress={resetBotRouteForm}>
-                重置表单
+            {selectedBindingId ? (
+              <Button
+                variant="outline"
+                tone="danger"
+                disabled={busy !== null}
+                onPress={() =>
+                  void runAction(
+                    'removeBinding',
+                    'bindings',
+                    () => plugin.request('tuitui.removeBinding', { id: selectedBindingId }),
+                    () => {
+                      resetBindingForm(snapshot.settings.defaultBotName)
+                      return {
+                        tab: 'bindings',
+                        tone: 'warning',
+                        title: '绑定已删除',
+                        message: '已解除该会话绑定。'
+                      }
+                    }
+                  )
+                }
+              >
+                删除绑定
               </Button>
             ) : null}
           </Row>
-
-          <Separator />
-
-          <Text size="xs" muted>
-            为 Orca Bot 添加内置 Tuitui MCP 工具的参考命令：
-          </Text>
-          <CodeView code={botToolsCmd} language="bash" label="Orca Bot MCP 命令" wrap />
         </Stack>
       </Card>
     </Stack>
   )
 }
 
-function DiagnosticsTab(props: { state: PluginStateSnapshot | null; isBusy: boolean }) {
-  const { state, isBusy } = props
-  const auditLogs: readonly AuditLogEntry[] = state?.auditLogs ?? []
-  const diagnosticsJson = read(diagnosticsJsonAtom)
-  const diagnosticsExportedAt = read(diagnosticsExportedAtAtom)
+// -----------------------------------------------------------------------------
+// Tab 4: Diagnostics & Audit Logs
+// -----------------------------------------------------------------------------
 
-  const logRows: TableRow[] = auditLogs.map((entry) => ({
+function renderDiagnosticsTab(snapshot: PluginStateSnapshot, busy: string | null) {
+  const diagJson = read(diagnosticsJsonAtom)
+  const mcpItems: KeyValueItem[] = [
+    { label: '监听地址', value: snapshot.mcpServer.url || DEFAULT_MCP_URL, code: true },
+    { label: '运行状态', value: snapshot.mcpServer.running ? '运行中' : '未运行' },
+    { label: '工具数量', value: `${snapshot.mcpServer.toolCount ?? 13} 个 (7 通用 + 6 Bridge)` },
+    {
+      label: '目标限制',
+      value: snapshot.mcpServer.allowAnyTarget
+        ? '任意目标 (mcpAllowAnyTarget)'
+        : '仅白名单与已绑定会话'
+    },
+    {
+      label: '最近调用',
+      value: snapshot.mcpLastSeenAt ? formatTime(snapshot.mcpLastSeenAt) : '无'
+    }
+  ]
+
+  const logRows: TableRow[] = snapshot.auditLogs.slice(0, 60).map((entry) => ({
     key: entry.id,
     cells: {
-      time: formatClock(entry.timestamp),
+      time: formatTime(entry.timestamp),
       level: entry.level.toUpperCase(),
       category: entry.category,
-      summary: entry.detail ? `${entry.message} — ${entry.detail}` : entry.message
+      summary: entry.message
     }
   }))
 
   return (
     <Stack gap="md">
-      <TabFeedback tab="diagnostics" />
+      {renderFeedback('diagnostics')}
 
-      <Card title="审计日志" description="展示近期连接、鉴权、命令、卡片、Teams、Agent 与 MCP 事件">
+      <Card title="内置本地 MCP 服务与脱敏诊断">
         <Stack gap="sm">
-          <Row justify="between" align="center" gap="sm">
-            <Text muted size="xs">
-              {`共 ${auditLogs.length} 条记录`}
-            </Text>
+          <KeyValue label="MCP 状态" items={mcpItems} />
+          {snapshot.mcpServer.lastError ? (
+            <Callout tone="danger" title="MCP 服务错误">
+              <Text size="sm">{snapshot.mcpServer.lastError}</Text>
+            </Callout>
+          ) : null}
+          <Row gap="sm" wrap>
             <Button
               variant="outline"
-              tone="danger"
-              size="xs"
-              icon="delete"
-              disabled={isBusy || auditLogs.length === 0}
-              onPress={handleClearAuditLogs}
+              disabled={busy !== null}
+              onPress={() =>
+                void runAction(
+                  'exportDiagnostics',
+                  'diagnostics',
+                  () => plugin.request('tuitui.exportDiagnostics'),
+                  (bundle) => {
+                    set(diagnosticsJsonAtom, JSON.stringify(bundle, null, 2))
+                    return {
+                      tab: 'diagnostics',
+                      tone: 'success',
+                      title: '诊断包已生成',
+                      message: '已移除全部密钥、账号、群 ID 和消息正文，可安全分享排查问题。'
+                    }
+                  }
+                )
+              }
             >
-              清空日志
+              导出脱敏诊断 JSON
+            </Button>
+            <Button
+              variant="ghost"
+              disabled={busy !== null || snapshot.auditLogs.length === 0}
+              onPress={() =>
+                void runAction(
+                  'clearAuditLogs',
+                  'diagnostics',
+                  () => plugin.request('tuitui.clearAuditLogs'),
+                  () => ({
+                    tab: 'diagnostics',
+                    tone: 'neutral',
+                    title: '日志已清空',
+                    message: '本地审计日志已清除。'
+                  })
+                )
+              }
+            >
+              清空审计日志
             </Button>
           </Row>
-
-          {auditLogs.length === 0 ? (
-            <EmptyState
-              title="暂无审计日志"
-              description="连接机器人或执行操作后将在此记录事件"
-              icon="file-text"
-            />
-          ) : (
-            <Table
-              label="审计日志列表"
-              columns={AUDIT_LOG_COLUMNS}
-              rows={logRows}
-              maxHeight="lg"
-              emptyText="暂无审计日志"
-            />
-          )}
+          {diagJson ? <CodeView label="脱敏诊断 JSON" language="json" code={diagJson} /> : null}
         </Stack>
       </Card>
 
-      <Card title="脱敏诊断导出" description="生成不包含任何敏感信息的诊断报告用于问题排查">
-        <Stack gap="sm">
-          <Callout tone="neutral" icon="info">
-            导出报告已自动脱敏：不包含 AppSecret、Webhook URL、用户账号名或任何消息内容。
-          </Callout>
-
-          <Row gap="sm" wrap>
-            <Button
-              variant="solid"
-              tone="accent"
-              icon="download"
-              disabled={isBusy}
-              onPress={handleExportDiagnostics}
-            >
-              生成脱敏诊断 JSON
-            </Button>
-            {diagnosticsJson && host.has('files.saveAs') ? (
-              <Button
-                variant="outline"
-                icon="file-text"
-                disabled={isBusy}
-                onPress={handleSaveDiagnosticsFile}
-              >
-                保存 JSON 文件
-              </Button>
-            ) : null}
-          </Row>
-
-          {diagnosticsJson ? (
-            <Stack gap="xs">
-              {diagnosticsExportedAt ? (
-                <Text muted size="xs">
-                  {`生成时间：${formatDateTime(diagnosticsExportedAt)}`}
-                </Text>
-              ) : null}
-              <CodeView
-                code={diagnosticsJson}
-                language="json"
-                label="脱敏诊断 JSON"
-                lineNumbers
-                maxHeight="lg"
-              />
-            </Stack>
-          ) : null}
-        </Stack>
+      <Card title={`审计日志 (${snapshot.auditLogs.length})`}>
+        {logRows.length === 0 ? (
+          <EmptyState title="暂无审计日志" description="连接、配对、派发与 MCP 调用事件会记录于此。" />
+        ) : (
+          <Table label="审计日志列表" columns={[...AUDIT_LOG_COLUMNS]} rows={logRows} />
+        )}
       </Card>
     </Stack>
   )
 }
 
-export default function Panel() {
-  const state = read(stateAtom)
+// -----------------------------------------------------------------------------
+// Panel Root Component
+// -----------------------------------------------------------------------------
+
+export function setup(ctx: PanelContext) {
+  void refreshState()
+  const offState = plugin.on('tuitui.stateChanged', (next: PluginStateSnapshot) => {
+    applySnapshot(next)
+    set(loadingAtom, false)
+  })
+  const offLog = plugin.on('tuitui.logAppended', (entry: AuditLogEntry) => {
+    update(stateAtom, (prev) => {
+      if (!prev) return prev
+      const nextLogs = [entry, ...prev.auditLogs.filter((l) => l.id !== entry.id)].slice(
+        0,
+        MAX_AUDIT_LOGS
+      )
+      return { ...prev, auditLogs: nextLogs }
+    })
+  })
+  ctx.subscriptions.push(offState, offLog)
+}
+
+export default function TuituiBotPanel() {
+  const snapshot = read(stateAtom)
   const loading = read(loadingAtom)
-  const busyAction = read(busyActionAtom)
+  const busy = read(busyActionAtom)
   const errorBanner = read(errorBannerAtom)
   const activeTab = read(activeTabAtom)
 
-  const status: ConnectionStatus = state?.connectionStatus ?? 'disconnected'
-  const statusBadge = getConnectionBadge(status)
-  const isBusy = busyAction !== null
-
   return (
-    <Stack gap="md">
-      <Row justify="between" align="center" gap="sm">
-        <Row align="center" gap="sm">
-          <Heading level={2}>Tuitui Bot</Heading>
-          <Badge tone={statusBadge.tone}>{statusBadge.label}</Badge>
+    <Box padding="md">
+      <Stack gap="md">
+        <Row justify="between" align="center" wrap>
+          <Stack gap="xs">
+            <Row gap="sm" align="center">
+              <Heading level={2}>Tuitui Bot Bridge</Heading>
+              {snapshot ? (
+                <Badge tone={connectionTone(snapshot.connectionStatus)}>
+                  {connectionLabel(snapshot.connectionStatus)}
+                </Badge>
+              ) : null}
+            </Row>
+            <Text size="sm" muted>
+              v0.2.0 · 推推 ↔ Orca Bot 桥接与本地 MCP（4 项最小权限）
+            </Text>
+          </Stack>
+          <Row gap="xs">
+            {snapshot?.connectionStatus === 'connected' ? (
+              <Button
+                variant="outline"
+                disabled={busy !== null}
+                onPress={() =>
+                  void runAction(
+                    'disconnect',
+                    'overview',
+                    () => plugin.request('tuitui.disconnect'),
+                    (next) => {
+                      applySnapshot(next)
+                    }
+                  )
+                }
+              >
+                断开
+              </Button>
+            ) : (
+              <Button
+                variant="solid"
+                tone="accent"
+                disabled={busy !== null}
+                onPress={() =>
+                  void runAction(
+                    'connect',
+                    'overview',
+                    () => plugin.request('tuitui.connect'),
+                    (next) => {
+                      applySnapshot(next)
+                    }
+                  )
+                }
+              >
+                连接
+              </Button>
+            )}
+            <Button variant="ghost" disabled={busy !== null} onPress={() => void refreshState()}>
+              刷新
+            </Button>
+          </Row>
         </Row>
-        <Row align="center" gap="xs">
-          {loading || isBusy ? <Spinner label="加载中" labelHidden /> : null}
-          <IconButton
-            icon="refresh"
-            label="Refresh"
-            variant="ghost"
-            size="sm"
-            disabled={isBusy}
-            onPress={handleRefresh}
-          />
-        </Row>
-      </Row>
 
-      {errorBanner ? (
-        <Callout tone="danger" title="加载异常" icon="error">
-          {errorBanner}
-        </Callout>
-      ) : null}
+        {errorBanner ? (
+          <Callout tone="danger" title="加载错误">
+            <Text size="sm">{errorBanner}</Text>
+          </Callout>
+        ) : null}
+        {snapshot?.lastError ? (
+          <Callout tone="warning" title="连接提示">
+            <Text size="sm">{snapshot.lastError}</Text>
+          </Callout>
+        ) : null}
 
-      {state?.lastError && status === 'error' ? (
-        <Callout tone="danger" title="连接错误" icon="warning">
-          {state.lastError}
-        </Callout>
-      ) : null}
-
-      <Tabs
-        label="Tuitui Bot 控制台"
-        value={activeTab}
-        onChange={(value) => set(activeTabAtom, value)}
-      >
-        <Tab value="overview" label="总览" icon="activity">
-          <OverviewTab state={state} isBusy={isBusy} />
-        </Tab>
-        <Tab value="credentials" label="凭据与安全" icon="settings">
-          <CredentialsTab state={state} isBusy={isBusy} />
-        </Tab>
-        <Tab value="bindings" label="绑定与路由" icon="link">
-          <BindingsTab state={state} isBusy={isBusy} />
-        </Tab>
-        <Tab value="diagnostics" label="日志与诊断" icon="file-text">
-          <DiagnosticsTab state={state} isBusy={isBusy} />
-        </Tab>
-      </Tabs>
-    </Stack>
+        {loading && !snapshot ? (
+          <Row gap="sm" align="center">
+            <Spinner label="正在加载 Tuitui Bot 状态" />
+            <Text muted>正在加载 Tuitui Bot 状态...</Text>
+          </Row>
+        ) : snapshot ? (
+          <Tabs label="Tuitui Bot 控制台" value={activeTab} onChange={(val) => set(activeTabAtom, val)}>
+            <Tab value="overview" label="概览与向导">
+              {renderOverviewTab(snapshot, busy)}
+            </Tab>
+            <Tab value="credentials" label="凭据与安全">
+              {renderCredentialsTab(snapshot, busy)}
+            </Tab>
+            <Tab value="bindings" label="Bot 路由与绑定">
+              {renderBindingsTab(snapshot, busy)}
+            </Tab>
+            <Tab value="diagnostics" label="诊断与日志">
+              {renderDiagnosticsTab(snapshot, busy)}
+            </Tab>
+          </Tabs>
+        ) : (
+          <EmptyState title="尚未获取到插件状态" description="点击右上角刷新重试。" />
+        )}
+      </Stack>
+    </Box>
   )
 }

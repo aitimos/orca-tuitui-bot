@@ -22,79 +22,31 @@ export const DEFAULT_SHORTCUT_COMMANDS: readonly TuituiShortcutCommand[] = [
   {
     name: '帮助',
     content: '/help',
-    description: '查看可用命令和当前会话绑定信息',
+    description: '查看可用命令、当前会话绑定与 Bot 路由列表',
     tag: 'Orca'
   },
   {
     name: '状态',
     content: '/status',
-    description: '查看绑定工作区、活跃 Agent 和终端状态',
+    description: '查看连接状态、默认 Bot、当前绑定与群聊回复模式',
     tag: 'Orca'
   },
   {
-    name: '项目列表',
-    content: '/projects',
-    description: '列出 Orca 主机上的项目',
+    name: 'Bot 列表',
+    content: '/bots',
+    description: '列出已配置的 Orca Bot 路由并发送一键绑定卡片',
     tag: 'Orca'
   },
   {
-    name: '工作区列表',
-    content: '/workspaces',
-    description: '列出 Orca 工作区并发送绑定卡片',
-    tag: 'Orca'
-  },
-  {
-    name: '绑定工作区',
-    content: '/bind ',
-    description: '将当前会话绑定到指定 Orca 工作区 (Admin)',
+    name: '绑定 Bot',
+    content: '/bind-bot ',
+    description: '将当前会话绑定到指定 Orca Bot 路由 (Admin)',
     tag: 'Orca'
   },
   {
     name: '解除绑定',
     content: '/unbind',
-    description: '解除当前会话的工作区或 Bot 绑定 (Admin)',
-    tag: 'Orca'
-  },
-  {
-    name: '启动 Agent',
-    content: '/launch ',
-    description: '在绑定工作区中启动 CLI Agent',
-    tag: 'Orca'
-  },
-  {
-    name: '新建 Worktree',
-    content: '/new-wt ',
-    description: '在指定项目中创建新的 Git worktree (Admin)',
-    tag: 'Orca'
-  },
-  {
-    name: '回复终端',
-    content: '/reply ',
-    description: '向等待中或活跃终端发送文本输入',
-    tag: 'Orca'
-  },
-  {
-    name: '查看输出',
-    content: '/read',
-    description: '读取绑定终端的最近输出',
-    tag: 'Orca'
-  },
-  {
-    name: '历史会话',
-    content: '/sessions',
-    description: '列出最近 Agent 会话并支持一键恢复',
-    tag: 'Orca'
-  },
-  {
-    name: '定时任务',
-    content: '/automations',
-    description: '查看和启停 Orca 定时任务 (Admin)',
-    tag: 'Orca'
-  },
-  {
-    name: '停止终端',
-    content: '/stop',
-    description: '关闭插件托管或聚焦的终端 (Admin)',
+    description: '解除当前会话的 Orca Bot 绑定 (Admin)',
     tag: 'Orca'
   },
   {
@@ -156,7 +108,7 @@ export class TuituiManager {
   private connectedAt?: number
   private botProfile: BotProfile | null = null
   private shortcutSync: ShortcutSyncStatus = { synced: false, count: 0 }
-  private blockedCount = 0
+  private pendingCount = 0
   private connectionGen = 0
   private activeAppId = ''
 
@@ -210,10 +162,10 @@ export class TuituiManager {
     return { ...this.shortcutSync }
   }
 
-  setBlockedCount(count: number): void {
+  setPendingCount(count: number): void {
     const normalized = Math.max(0, Math.trunc(count))
-    if (normalized === this.blockedCount) return
-    this.blockedCount = normalized
+    if (normalized === this.pendingCount) return
+    this.pendingCount = normalized
     void this.updateStatusBar()
   }
 
@@ -618,7 +570,6 @@ export class TuituiManager {
       })
       .catch(() => {})
 
-    // Notify listeners so UI snapshots pick up botProfile & shortcutSync
     this.notifyStatusListeners()
   }
 
@@ -665,10 +616,10 @@ export class TuituiManager {
 
     switch (this.status) {
       case 'connected':
-        if (this.blockedCount > 0) {
-          text = `Tuitui: Online (${this.blockedCount} blocked)`
-          tone = 'warning'
-          tooltip = `Tuitui Bot connected (${this.blockedCount} agent waiting for input)`
+        if (this.pendingCount > 0) {
+          text = `Tuitui: Online (${this.pendingCount} pending)`
+          tone = 'accent'
+          tooltip = `Tuitui Bot connected (${this.pendingCount} Orca Bot request(s) in flight)`
         } else {
           text = 'Tuitui: Online'
           tone = 'success'
@@ -754,9 +705,7 @@ export class TuituiManager {
       }
     }
     return {
-      debug: () => {
-        // Keep SDK debug logs quiet by default
-      },
+      debug: () => {},
       info: (msg, ctx) => format('info', msg, ctx),
       warn: (msg, ctx) => format('warn', msg, ctx),
       error: (msg, ctx) => format('error', msg, ctx)

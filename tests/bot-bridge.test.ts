@@ -1,0 +1,281 @@
+import type { TuituiBotClient } from '@qihoo/tuitui-bot-sdk'
+import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
+import {
+  AUTOMATION_MAX_PICK_PATHS,
+  AUTOMATION_PICK_FIELDS,
+  buildAutomationCommand,
+  buildMcpToolCommand,
+  getRouteVerificationDisplay
+} from '../src/shared/setup-guide.js'
+import * as workerMod from '../src/worker/index.js'
+import { setWorkerTestOverrides } from '../src/worker/index.js'
+
+function createMockTuituiClient() {
+  const sentTexts: unknown[] = []
+  const sentCards: unknown[] = []
+  let onConnectedCb: (() => void) | undefined
+
+  const client = {
+    im: {
+      sendText: async (p: unknown) => {
+        sentTexts.push(p)
+        return { errcode: 0, msgid: `m_${sentTexts.length}` }
+      },
+      sendInteractive: async (p: unknown) => {
+        sentCards.push(p)
+        return { errcode: 0, msgid: `c_${sentCards.length}` }
+      },
+      modifyInteractive: async () => ({ errcode: 0 }),
+      sendFile: async () => ({ errcode: 0 }),
+      emojiReaction: async () => ({ errcode: 0 }),
+      getHistory: async () => ({ messages: [] })
+    },
+    teams: {
+      sendPost: async () => ({ errcode: 0, post_id: 'p_1' }),
+      sendFile: async () => ({ errcode: 0 }),
+      emojiReaction: async () => ({ errcode: 0 }),
+      getPostChainForAgent: async () => []
+    },
+    property: {
+      info: async () => ({ uid: 'bot_1', name: 'TuituiTestBot', account: 'tt_bot' }),
+      setShortcutCommands: async () => ({ errcode: 0 })
+    },
+    event: {
+      subscribe: (handlers: { onConnected?: () => void }) => {
+        onConnectedCb = handlers.onConnected
+        return { unsubscribe: () => {} }
+      }
+    }
+  } as unknown as TuituiBotClient
+
+  return {
+    client,
+    sentTexts,
+    sentCards,
+    triggerConnected: () => onConnectedCb?.()
+  }
+}
+
+describe('Setup Guide & 12-path webhook.call invariant', () => {
+  test('enforces <= 12 pick= paths and builds HTTP MCP + automation commands', () => {
+    assert.ok(AUTOMATION_PICK_FIELDS.length <= AUTOMATION_MAX_PICK_PATHS)
+    assert.equal(AUTOMATION_PICK_FIELDS.length, 12)
+
+    const mcpCmd = buildMcpToolCommand('http://127.0.0.1:19471/mcp', 'MyBot')
+    assert.ok(mcpCmd.includes("orca bot tools add 'http://127.0.0.1:19471/mcp'"))
+    assert.ok(mcpCmd.includes("--bot 'MyBot'"))
+
+    const autoCmd = buildAutomationCommand('MyBot')
+    assert.ok(autoCmd.includes('webhook.call subject-from=body.request_id pick='))
+    assert.ok(autoCmd.includes('body.sender_role'))
+    assert.ok(autoCmd.includes('body.is_owner'))
+
+    assert.equal(getRouteVerificationDisplay({ webhookConfigured: false }).label, '— 未配置')
+    assert.equal(getRouteVerificationDisplay({ webhookConfigured: true, webhookInvalid: true }).label, '⚠ 地址无效')
+    assert.equal(
+      getRouteVerificationDisplay({ webhookConfigured: true, verifiedAt: '2026-12-29T00:00:00Z' }).label,
+      '✓ 已验证'
+    )
+    assert.equal(getRouteVerificationDisplay({ webhookConfigured: true }).label, '○ 待验证')
+  })
+})
+
+describe('Worker v0.2.0 mountWorker integration (4 minimal capabilities)', () => {
+  test('route verification, owner-dm priv_ persistence, live revocation, and zero PII diagnostics with zero refusals', async () => {
+    const mock = createMockTuituiClient()
+    const webhooks: Array<{ url: string; body: Record<string, unknown> }> = []
+
+    setWorkerTestOverrides({
+      clientFactory: () => mock.client,
+      fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+        webhooks.push({
+          url: String(input),
+          body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        })
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }) as typeof fetch,
+      startMcpServer: false,
+      autoConnect: false,
+      webhookRetryDelaysMs: [0]
+    })
+
+    const w = await mountWorker(workerMod, {
+      host: mockHost({
+        settings: {
+          appId: 'app_real_987654321',
+          adminAccounts: 'alice_owner',
+          allowedGroups: 'grp_alpha',
+          defaultBotName: 'MyBot',
+          groupReplyMode: 'in-place',
+          groupMemberChatIds: 'grp_alpha',
+          allowOwnerInUnlistedGroups: true
+        },
+        secrets: {
+          app_secret: 'super_secret_token_999'
+        }
+      })
+    })
+
+    try {
+      await w.request('tuitui.connect')
+      mock.triggerConnected()
+      await Promise.resolve()
+
+      // 1. Add Bot route via Panel RPC
+      const routesBefore = (await w.request('tuitui.upsertBotRoute', {
+        name: 'MyBot',
+        webhookUrl: 'https://orca.local/hooks/mybot-secret-111',
+        enabled: true,
+        setDefault: true
+      })) as Array<{ name: string; verifiedAt?: string; isDefault?: boolean }>
+      assert.equal(routesBefore.length, 1)
+      assert.equal(routesBefore[0].isDefault, true)
+      assert.equal(routesBefore[0].verifiedAt, undefined)
+
+      const rt = workerMod.getActiveWorkerRuntime()!
+
+      // 2. Dispatch DM -> complete -> route becomes verified
+      const dmDispatch = await rt.botBridge.dispatchToBot({
+        botName: 'MyBot',
+        kind: 'direct',
+        targetId: 'alice_owner',
+        senderAccount: 'alice_owner',
+        senderRole: 'admin',
+        text: 'hello'
+      })
+      assert.equal(dmDispatch.ok, true)
+      await rt.botBridge.handleComplete({
+        request_id: dmDispatch.requestId!,
+        answer: 'hi there'
+      })
+
+      const snapVerified = (await w.request('tuitui.getState')) as {
+        botRoutes: Array<{ name: string; verifiedAt?: string }>
+      }
+      assert.ok(snapVerified.botRoutes[0].verifiedAt)
+
+      // Updating webhook URL automatically invalidates verification badge!
+      const routesAfterChange = (await w.request('tuitui.upsertBotRoute', {
+        name: 'MyBot',
+        webhookUrl: 'https://orca.local/hooks/mybot-secret-222',
+        enabled: true,
+        setDefault: true
+      })) as Array<{ name: string; verifiedAt?: string }>
+      assert.equal(routesAfterChange[0].verifiedAt, undefined)
+
+      // 3. Test mem_ and unl_ forbidden proactive writes + permanent live revocation
+      const memDispatch = await rt.botBridge.dispatchToBot({
+        botName: 'MyBot',
+        kind: 'group',
+        targetId: 'grp_alpha',
+        senderAccount: 'guest_u',
+        senderRole: 'group_member',
+        text: 'readonly question'
+      })
+      assert.equal(memDispatch.ok, true)
+      assert.match(memDispatch.conversationKey!, /^mem_/)
+
+      await assert.rejects(
+        () =>
+          rt.botBridge.handleNotify({
+            conversation_key: memDispatch.conversationKey!,
+            text: 'should fail'
+          }),
+        /forbidden/i
+      )
+      await assert.rejects(
+        () =>
+          rt.botBridge.handleProgress({
+            request_id: memDispatch.requestId!,
+            text: 'progress not allowed'
+          }),
+        /forbidden/i
+      )
+
+      // Narrowing group member access via Panel RPC revokes in-flight mem_ request permanently
+      await w.request('tuitui.setGroupMemberAllowlist', {
+        targetId: 'grp_alpha',
+        accounts: ['someone_else']
+      })
+      await assert.rejects(
+        () =>
+          rt.botBridge.handleComplete({
+            request_id: memDispatch.requestId!,
+            answer: 'too late'
+          }),
+        /forbidden/i
+      )
+
+      // Unlisted group one-off request (`unl_`) revoked when allowOwnerInUnlistedGroups turned off
+      const unlDispatch = await rt.botBridge.dispatchToBot({
+        botName: 'MyBot',
+        kind: 'group',
+        targetId: 'grp_unlisted_xyz',
+        senderAccount: 'alice_owner',
+        senderRole: 'admin',
+        unlistedGroup: true,
+        text: 'quick check'
+      })
+      assert.equal(unlDispatch.ok, true)
+      assert.match(unlDispatch.conversationKey!, /^unl_/)
+      await assert.rejects(
+        () =>
+          rt.botBridge.handleAsk({
+            conversation_key: unlDispatch.conversationKey!,
+            question: 'choose?',
+            options: ['A', 'B']
+          }),
+        /forbidden/i
+      )
+      await w.request('tuitui.setOwnerUnlistedGroupAccess', { enabled: false })
+      await assert.rejects(
+        () =>
+          rt.botBridge.handleComplete({
+            request_id: unlDispatch.requestId!,
+            answer: 'should be revoked'
+          }),
+        /forbidden/i
+      )
+
+      // 4. Switch to owner-dm -> public group writes are forbidden, priv_ handle persists & works
+      await w.request('tuitui.setGroupReplyMode', { mode: 'owner-dm' })
+      const dmGroupDispatch = await rt.botBridge.dispatchToBot({
+        botName: 'MyBot',
+        kind: 'group',
+        targetId: 'grp_alpha',
+        chatName: 'Alpha Group',
+        senderAccount: 'alice_owner',
+        senderRole: 'admin',
+        text: 'private summary'
+      })
+      assert.equal(dmGroupDispatch.ok, true)
+      const privKey = dmGroupDispatch.conversationKey!
+      assert.match(privKey, /^priv_/)
+
+      // Public tt_group_ key notify is forbidden while groupReplyMode === 'owner-dm'
+      const savedHandles = await rt.configStore.listReplyHandles()
+      assert.ok(savedHandles.some((h) => h.conversationKey === privKey))
+      await rt.botBridge.handleNotify({
+        conversation_key: privKey,
+        text: 'Async private update'
+      })
+      const lastMsg = mock.sentTexts[mock.sentTexts.length - 1] as { to: { accounts?: string[] } }
+      assert.deepEqual(lastMsg.to, { accounts: ['alice_owner'] })
+
+      // 5. Export diagnostics: zero secrets, zero raw appId, zero account/group IDs
+      const diag = await w.request('tuitui.exportDiagnostics')
+      const diagStr = JSON.stringify(diag)
+      assert.equal(diagStr.includes('super_secret_token_999'), false)
+      assert.equal(diagStr.includes('mybot-secret-222'), false)
+      assert.equal(diagStr.includes('app_real_987654321'), false)
+      assert.equal(diagStr.includes('alice_owner'), false)
+      assert.equal(diagStr.includes('grp_alpha'), false)
+
+      // Zero host capability refusals under the 4-capability manifest!
+      assert.deepEqual(w.refusals, [])
+    } finally {
+      setWorkerTestOverrides(null)
+      await w.deactivate()
+    }
+  })
+})

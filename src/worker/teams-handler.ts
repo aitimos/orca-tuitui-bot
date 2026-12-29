@@ -1,29 +1,27 @@
-import crypto from 'node:crypto'
 import type {
-  TuituiApiResponse,
   TuituiEventBody,
   TuituiPostChainItem,
   TuituiTeamsPostData
 } from '@qihoo/tuitui-bot-sdk'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { ActiveRunContext, ConversationBinding } from '../shared/types.js'
-import { makeDeclineRateLimitKey, type AccessControl } from './access-control.js'
+import type { PluginSettings } from '../shared/types.js'
+import { parseAccessList, type AccessControl } from './access-control.js'
 import type { OrcaBotBridge } from './bot-bridge.js'
 import { makeBindingId, type ConfigStore } from './config-store.js'
 import { buildTeamsPostPrompt } from './context-builder.js'
 import { isSelfTuituiEvent, stripLeadingBotMention } from './helpers.js'
-import { redactSecrets, truncateText } from './redact.js'
+import { redactSecrets } from './redact.js'
 import type { TuituiManager } from './tuitui-manager.js'
 
 const MAX_RECENT_HANDLED_POSTS = 500
 
 export interface TeamsPostHandlerOptions {
-  orca: Pick<OrcaWorkerApi, 'host' | 'log'>
+  orca: Pick<OrcaWorkerApi, 'log'>
   configStore: ConfigStore
   accessControl: AccessControl
   tuituiManager: TuituiManager
   botBridge: OrcaBotBridge
-  onRunStarted?: (ctx: ActiveRunContext) => void | Promise<void>
+  onStateChanged?: () => void | Promise<void>
 }
 
 function isTeamsPostData(data: unknown): data is TuituiTeamsPostData {
@@ -36,41 +34,16 @@ function isTeamsPostData(data: unknown): data is TuituiTeamsPostData {
   )
 }
 
-function extractPostId(response: TuituiApiResponse | undefined | null): string | undefined {
-  if (!response || typeof response !== 'object') return undefined
-  const candidates: unknown[] = [
-    response.post_id,
-    response.id,
-    response.msgid,
-    typeof response.data === 'object' && response.data !== null
-      ? (response.data as Record<string, unknown>).post_id
-      : undefined,
-    typeof response.data === 'object' && response.data !== null
-      ? (response.data as Record<string, unknown>).id
-      : undefined
-  ]
-  for (const val of candidates) {
-    if (typeof val === 'string' && val.trim()) {
-      return val.trim()
-    }
-    if (typeof val === 'number' && Number.isFinite(val)) {
-      return String(val)
-    }
-  }
-  return undefined
-}
-
 export class TeamsPostHandler {
-  private readonly orca: Pick<OrcaWorkerApi, 'host' | 'log'>
+  private readonly orca: Pick<OrcaWorkerApi, 'log'>
   private readonly configStore: ConfigStore
   private readonly accessControl: AccessControl
   private readonly tuituiManager: TuituiManager
   private readonly botBridge: OrcaBotBridge
-  private readonly onRunStarted?: (ctx: ActiveRunContext) => void | Promise<void>
+  private readonly onStateChanged?: () => void | Promise<void>
 
-  /** Tracks handled post IDs (and bot-created placeholder post IDs) to avoid duplicate/modify loops. */
+  /** Tracks handled post IDs to avoid duplicate triggers on `teams_post_modify`. */
   private readonly handledPostIds = new Set<string>()
-  private readonly botOwnPostIds = new Set<string>()
 
   constructor(options: TeamsPostHandlerOptions) {
     this.orca = options.orca
@@ -78,7 +51,7 @@ export class TeamsPostHandler {
     this.accessControl = options.accessControl
     this.tuituiManager = options.tuituiManager
     this.botBridge = options.botBridge
-    this.onRunStarted = options.onRunStarted
+    this.onStateChanged = options.onStateChanged
   }
 
   async handleEvent(body: TuituiEventBody): Promise<void> {
@@ -97,8 +70,8 @@ export class TeamsPostHandler {
       return
     }
 
-    // Ignore events originating from the bot itself or edits to our own placeholder posts
-    if (this.isSelfEvent(body, postId)) {
+    // Ignore events originating from this bot itself
+    if (isSelfTuituiEvent(body, this.tuituiManager.getBotProfile())) {
       return
     }
 
@@ -107,33 +80,46 @@ export class TeamsPostHandler {
       return
     }
 
-    const binding = await this.configStore.findBindingByTarget('channel', channelId, teamId)
-    if (!binding || binding.kind !== 'channel' || binding.autoReplyTeamsPost === false) {
-      return
-    }
-
-    const threadRootPostId =
-      data.is_reply && typeof data.parent_id === 'string' && data.parent_id.trim()
-        ? data.parent_id.trim()
-        : postId
-
-    const existingThread = await this.configStore.findTeamsThread(threadRootPostId)
-    const isTrackedThreadReply = Boolean(
-      data.is_reply &&
-        existingThread &&
-        existingThread.channelId === channelId &&
-        existingThread.teamId === teamId
-    )
-
-    // Only trigger on @bot mention OR a reply inside an already-tracked bot thread
-    if (!data.at_me && !isTrackedThreadReply) {
+    // Only react to explicit @bot mentions in Teams channels
+    if (!data.at_me) {
       return
     }
 
     const settings = await this.configStore.getSettings()
-    const conversationKey = makeBindingId('channel', channelId, teamId)
+    const binding = await this.configStore.findBindingByTarget('channel', channelId, teamId)
+    if (binding && binding.autoReplyTeamsPost === false) {
+      return
+    }
+
     const userAccount = (body.user_account ?? '').trim()
     const userName = (body.user_name ?? '').trim() || userAccount
+    const conversationKey = makeBindingId('channel', channelId, teamId)
+    const isAllowlisted = this.accessControl.isGroupOrChannelAllowlisted(
+      'channel',
+      channelId,
+      teamId,
+      settings
+    )
+    const isAdmin = parseAccessList(settings.adminAccounts).some(
+      (a) => a.toLowerCase() === userAccount.toLowerCase()
+    )
+
+    // Record unlisted Teams channels where @bot occurred (metadata only, 60s dedupe)
+    if (!isAllowlisted) {
+      const channelLabel = [data.team_name?.trim(), data.channel_name?.trim()]
+        .filter(Boolean)
+        .join(' / ')
+      await this.configStore
+        .recordDiscoveredTarget({
+          kind: 'channel',
+          targetId: channelId,
+          teamId,
+          name: channelLabel || undefined,
+          adminMentioned: isAdmin
+        })
+        .catch(() => {})
+      void this.onStateChanged?.()
+    }
 
     const decision = this.accessControl.evaluate(
       {
@@ -156,30 +142,11 @@ export class TeamsPostHandler {
           conversationId: conversationKey,
           message: decision.rateLimited
             ? 'Blocked Teams post due to bot-to-bot loop circuit breaker'
-            : `Denied unauthorized Teams post (${decision.reason ?? 'denied'})`
+            : `Ignored unauthorized Teams post (${decision.reason ?? 'denied'})`
         })
         .catch(() => {})
-
-      if (!decision.rateLimited) {
-        const rateKey = makeDeclineRateLimitKey(conversationKey, userAccount || body.uid || 'unknown')
-        if (this.accessControl.shouldSendUnauthorizedDecline(rateKey)) {
-          const client = this.tuituiManager.getClient()
-          if (client) {
-            await client.teams
-              .sendPost({
-                teamId,
-                channelId,
-                parentId: threadRootPostId,
-                text: '您好，当前账号或频道暂无权限触发 Orca Bot，请联系管理员将您的账号或该 Teams 频道加入白名单。'
-              })
-              .catch(() => {})
-          }
-        }
-      }
       return
     }
-
-    this.rememberHandledPost(postId)
 
     const botProfile = this.tuituiManager.getBotProfile()
     const cleanedText = stripLeadingBotMention(
@@ -188,358 +155,147 @@ export class TeamsPostHandler {
       Boolean(data.at_me)
     )
 
+    // For read-only group_member requests, drop empty prompts silently and never allow /<BotName> switching
+    let targetBotName = await this.resolveDefaultBotName(binding?.botName, settings)
+    let promptBody = cleanedText
+
+    if (decision.role === 'group_member') {
+      if (!cleanedText.trim()) return
+    } else if (cleanedText.startsWith('/')) {
+      const match = cleanedText.match(/^\/(\S+)(?:\s+([\s\S]*))?$/)
+      if (match?.[1]) {
+        const route = await this.configStore.getBotRouteMeta(match[1])
+        if (route && route.enabled) {
+          targetBotName = route.name
+          promptBody = (match[2] ?? '').trim()
+        }
+      }
+    }
+
+    const ownerDmSilent =
+      decision.role === 'admin' && settings.groupReplyMode === 'owner-dm'
+
+    if (!targetBotName) {
+      const notice =
+        '❌ 尚未配置可用的 Orca Bot 路由（请在 Orca 右侧 Tuitui Bot 面板添加 Bot 路由并设为默认，或绑定本频道）。'
+      await this.sendErrorNotice({
+        ownerDmSilent,
+        senderAccount: userAccount,
+        teamId,
+        channelId,
+        threadRootPostId:
+          data.is_reply && typeof data.parent_id === 'string' && data.parent_id.trim()
+            ? data.parent_id.trim()
+            : postId,
+        text: notice
+      })
+      return
+    }
+
+    this.rememberHandledPost(postId)
+
+    const threadRootPostId =
+      data.is_reply && typeof data.parent_id === 'string' && data.parent_id.trim()
+        ? data.parent_id.trim()
+        : postId
+
     const dynamicSecrets = await this.configStore.getAllDynamicSecrets()
     const postChain = await this.fetchPostChainSafe(teamId, channelId, threadRootPostId)
 
     const built = buildTeamsPostPrompt({
       post: data,
       postChain,
-      userTextOverride: cleanedText,
+      userTextOverride: promptBody,
       senderName: userName,
       senderAccount: userAccount || body.uid || 'unknown',
       role: decision.role,
       dynamicSecrets
     })
 
-    if (binding.mode === 'orca-bot') {
-      await this.handleOrcaBotChannelPost({
-        binding,
-        teamId,
-        channelId,
-        postId,
-        threadRootPostId,
-        channelName: data.channel_name || binding.label,
-        senderAccount: userAccount || body.uid || 'unknown',
-        senderName: userName,
-        senderRole: decision.role,
-        prompt: built.prompt
-      })
-      return
+    // In owner-dm mode, leave ZERO public footprint (no 👀 reaction in the channel)
+    if (!ownerDmSilent) {
+      await this.tuituiManager.setTeamsEmojiReaction(teamId, channelId, postId, '👀', false)
     }
 
-    await this.handleWorkspaceChannelPost({
-      binding,
-      existingThread,
-      teamId,
-      channelId,
-      postId,
-      threadRootPostId,
-      senderAccount: userAccount || body.uid || 'unknown',
-      defaultAgent: binding.defaultAgent || settings.defaultAgent,
-      prompt: built.prompt,
-      dynamicSecrets
-    })
-  }
-
-  // ---------------------------------------------------------------------------
-  // Internals
-  // ---------------------------------------------------------------------------
-
-  private async handleOrcaBotChannelPost(opts: {
-    binding: ConversationBinding
-    teamId: string
-    channelId: string
-    postId: string
-    threadRootPostId: string
-    channelName: string
-    senderAccount: string
-    senderName: string
-    senderRole: 'admin' | 'operator' | 'denied'
-    prompt: string
-  }): Promise<void> {
-    const client = this.tuituiManager.getClient()
-    if (!opts.binding.botName) {
-      if (client) {
-        await client.teams
-          .sendPost({
-            teamId: opts.teamId,
-            channelId: opts.channelId,
-            parentId: opts.threadRootPostId,
-            text: '❌ 当前频道绑定为 `orca-bot` 模式，但尚未指定 Bot 名称，请在 Orca 面板中完善绑定配置。'
-          })
-          .catch(() => {})
-      }
-      return
-    }
-
-    await this.tuituiManager.setTeamsEmojiReaction(
-      opts.teamId,
-      opts.channelId,
-      opts.postId,
-      '👀',
-      false
-    )
+    const channelLabel =
+      [data.team_name?.trim(), data.channel_name?.trim()].filter(Boolean).join(' / ') ||
+      binding?.label ||
+      channelId
 
     const result = await this.botBridge.dispatchToBot({
-      botName: opts.binding.botName,
+      botName: targetBotName,
       kind: 'channel',
-      targetId: opts.channelId,
-      teamId: opts.teamId,
-      parentPostId: opts.threadRootPostId,
-      chatName: opts.channelName,
-      messageId: opts.postId,
-      senderAccount: opts.senderAccount,
-      senderName: opts.senderName,
-      senderRole: opts.senderRole,
-      text: opts.prompt
+      targetId: channelId,
+      teamId,
+      parentPostId: threadRootPostId,
+      chatName: channelLabel,
+      messageId: postId,
+      senderAccount: userAccount || body.uid || 'unknown',
+      senderName: userName,
+      senderRole: decision.role,
+      unlistedGroup: decision.unlistedGroup,
+      text: built.prompt
     })
 
     if (!result.ok) {
-      await this.tuituiManager.clearTeamsPendingEmoji(opts.teamId, opts.channelId, opts.postId)
-      if (client) {
-        await client.teams
-          .sendPost({
-            teamId: opts.teamId,
-            channelId: opts.channelId,
-            parentId: opts.threadRootPostId,
-            text: `❌ ${result.error ?? '转发到 Orca Bot 失败。'}`
-          })
-          .catch(() => {})
+      if (!ownerDmSilent) {
+        await this.tuituiManager.clearTeamsPendingEmoji(teamId, channelId, postId)
       }
+      await this.sendErrorNotice({
+        ownerDmSilent,
+        senderAccount: userAccount,
+        teamId,
+        channelId,
+        threadRootPostId,
+        text: `❌ ${result.error ?? '转发到 Orca Bot 失败。'}`
+      })
     }
   }
 
-  private async handleWorkspaceChannelPost(opts: {
-    binding: ConversationBinding
-    existingThread: Awaited<ReturnType<ConfigStore['findTeamsThread']>>
+  private async resolveDefaultBotName(
+    boundBotName: string | undefined,
+    settings: PluginSettings
+  ): Promise<string | null> {
+    if (boundBotName?.trim()) {
+      const route = await this.configStore.getBotRouteMeta(boundBotName)
+      if (route?.enabled) return route.name
+    }
+    if (settings.defaultBotName.trim()) {
+      const route = await this.configStore.getBotRouteMeta(settings.defaultBotName)
+      if (route?.enabled) return route.name
+    }
+    const routes = await this.configStore.listBotRoutes()
+    const enabled = routes.filter((r) => r.enabled)
+    return enabled.length === 1 ? enabled[0].name : null
+  }
+
+  private async sendErrorNotice(opts: {
+    ownerDmSilent: boolean
+    senderAccount: string
     teamId: string
     channelId: string
-    postId: string
     threadRootPostId: string
-    senderAccount: string
-    defaultAgent: string
-    prompt: string
-    dynamicSecrets: readonly string[]
+    text: string
   }): Promise<void> {
-    const client = this.tuituiManager.getClient()
-    const workspaceId = opts.binding.workspaceId
-    if (!workspaceId) {
-      if (client) {
-        await client.teams
-          .sendPost({
-            teamId: opts.teamId,
-            channelId: opts.channelId,
-            parentId: opts.threadRootPostId,
-            text: '❌ 当前频道绑定未指定有效的 Orca 工作区，请在 Orca 面板中重新配置。'
-          })
+    if (opts.ownerDmSilent) {
+      if (opts.senderAccount) {
+        await this.tuituiManager
+          .sendMarkdownOrAttachment({ accounts: [opts.senderAccount] }, opts.text)
           .catch(() => {})
       }
       return
     }
-
-    await this.tuituiManager.setTeamsEmojiReaction(
-      opts.teamId,
-      opts.channelId,
-      opts.postId,
-      '👀',
-      false
-    )
-
-    // 1. Check if an existing thread binding still has a live terminal
-    if (
-      opts.existingThread &&
-      opts.existingThread.teamId === opts.teamId &&
-      opts.existingThread.channelId === opts.channelId &&
-      (await this.isTerminalAlive(opts.existingThread.workspaceId, opts.existingThread.terminalId))
-    ) {
-      try {
-        await this.orca.host.call('terminal.sendText', {
-          terminalId: opts.existingThread.terminalId,
-          text: opts.prompt,
-          enter: true
-        })
-
-        let replyPostId = opts.existingThread.replyPostId
-        if (client) {
-          const placeholderResp = await client.teams
-            .sendPost({
-              teamId: opts.teamId,
-              channelId: opts.channelId,
-              parentId: opts.threadRootPostId,
-              text: `⏳ 已将回复发送至关联终端 (\`${opts.existingThread.terminalId.slice(0, 8)}\`)，Agent 正在处理...`
-            })
-            .catch(() => undefined)
-          const createdId = extractPostId(placeholderResp)
-          if (createdId) {
-            replyPostId = createdId
-            this.rememberBotOwnPost(createdId)
-          }
-        }
-
-        await this.configStore.upsertTeamsThread({
-          postId: opts.threadRootPostId,
-          teamId: opts.teamId,
-          channelId: opts.channelId,
-          bindingId: opts.binding.id,
-          workspaceId: opts.existingThread.workspaceId,
-          terminalId: opts.existingThread.terminalId,
-          ...(replyPostId ? { replyPostId } : {}),
-          ...(opts.existingThread.agent ? { agent: opts.existingThread.agent } : {}),
-          updatedAt: Date.now()
-        })
-
-        const runCtx: ActiveRunContext = {
-          runId: `run_${crypto.randomUUID().replace(/-/g, '')}`,
-          sessionKey: `teams:${opts.teamId}:${opts.channelId}:${opts.threadRootPostId}`,
-          terminalId: opts.existingThread.terminalId,
-          workspaceId: opts.existingThread.workspaceId,
-          bindingId: opts.binding.id,
-          conversationKind: 'channel',
-          targetId: opts.channelId,
-          teamId: opts.teamId,
-          ...(opts.postId !== opts.threadRootPostId ? { parentPostId: opts.threadRootPostId } : {}),
-          sourceMessageId: opts.postId,
-          ...(replyPostId ? { replyPostId } : {}),
-          ...(opts.existingThread.agent ? { agent: opts.existingThread.agent } : {}),
-          senderAccount: opts.senderAccount,
-          startedAt: Date.now(),
-          stepCount: 0
-        }
-        await this.onRunStarted?.(runCtx)
-
-        await this.configStore
-          .appendAuditLog({
-            level: 'info',
-            category: 'teams',
-            actor: opts.senderAccount,
-            conversationId: opts.binding.id,
-            workspaceId: opts.existingThread.workspaceId,
-            terminalId: opts.existingThread.terminalId,
-            message: `Routed Teams thread reply (${opts.postId}) to existing terminal`
-          })
-          .catch(() => {})
-        return
-      } catch (err) {
-        const safeErr = truncateText(
-          redactSecrets(err instanceof Error ? err.message : String(err), opts.dynamicSecrets),
-          300,
-          'head'
-        ).text
-        this.orca.log(
-          `[teams] Failed sending to existing thread terminal ${opts.existingThread.terminalId}, launching new agent: ${safeErr}`
-        )
-      }
-    }
-
-    // 2. New thread (or previous terminal closed): post placeholder reply and launch a new Agent
-    const workspaceLabel = opts.binding.workspaceName || workspaceId
-    let placeholderPostId: string | undefined
+    const client = this.tuituiManager.getClient()
     if (client) {
-      try {
-        const placeholderResp = await client.teams.sendPost({
+      await client.teams
+        .sendPost({
           teamId: opts.teamId,
           channelId: opts.channelId,
           parentId: opts.threadRootPostId,
-          text: `🤖 正在工作区 **${workspaceLabel}** 启动 \`${opts.defaultAgent}\` 处理本帖，请稍候...`
-        })
-        placeholderPostId = extractPostId(placeholderResp)
-        if (placeholderPostId) {
-          this.rememberBotOwnPost(placeholderPostId)
-        }
-      } catch (err) {
-        const safeErr = redactSecrets(
-          err instanceof Error ? err.message : String(err),
-          opts.dynamicSecrets
-        )
-        this.orca.log(`[teams] Failed to post placeholder reply: ${safeErr}`)
-      }
-    }
-
-    let launchedTerminalId: string
-    try {
-      const launched = await this.orca.host.call('agent.launch', {
-        workspaceId,
-        agent: opts.defaultAgent,
-        prompt: opts.prompt
-      })
-      launchedTerminalId = launched.terminalId
-    } catch (err) {
-      const safeErr = truncateText(
-        redactSecrets(err instanceof Error ? err.message : String(err), opts.dynamicSecrets),
-        300,
-        'head'
-      ).text
-      await this.tuituiManager.clearTeamsPendingEmoji(opts.teamId, opts.channelId, opts.postId)
-      if (client) {
-        const failureText = `❌ 在工作区 **${workspaceLabel}** 启动 \`${opts.defaultAgent}\` 失败：${safeErr}`
-        if (placeholderPostId) {
-          await client.teams
-            .editPost({
-              teamId: opts.teamId,
-              channelId: opts.channelId,
-              postId: placeholderPostId,
-              text: failureText
-            })
-            .catch(() => {})
-        } else {
-          await client.teams
-            .sendPost({
-              teamId: opts.teamId,
-              channelId: opts.channelId,
-              parentId: opts.threadRootPostId,
-              text: failureText
-            })
-            .catch(() => {})
-        }
-      }
-      await this.configStore
-        .appendAuditLog({
-          level: 'error',
-          category: 'teams',
-          actor: opts.senderAccount,
-          conversationId: opts.binding.id,
-          workspaceId,
-          message: `Failed to launch agent for Teams post ${opts.postId}`,
-          detail: safeErr
+          text: opts.text
         })
         .catch(() => {})
-      return
     }
-
-    await this.configStore.upsertTeamsThread({
-      postId: opts.threadRootPostId,
-      teamId: opts.teamId,
-      channelId: opts.channelId,
-      bindingId: opts.binding.id,
-      workspaceId,
-      terminalId: launchedTerminalId,
-      ...(placeholderPostId ? { replyPostId: placeholderPostId } : {}),
-      agent: opts.defaultAgent,
-      updatedAt: Date.now()
-    })
-
-    await this.configStore.updateBindingActiveTerminal(opts.binding.id, launchedTerminalId)
-
-    const runCtx: ActiveRunContext = {
-      runId: `run_${crypto.randomUUID().replace(/-/g, '')}`,
-      sessionKey: `teams:${opts.teamId}:${opts.channelId}:${opts.threadRootPostId}`,
-      terminalId: launchedTerminalId,
-      workspaceId,
-      bindingId: opts.binding.id,
-      conversationKind: 'channel',
-      targetId: opts.channelId,
-      teamId: opts.teamId,
-      ...(opts.postId !== opts.threadRootPostId ? { parentPostId: opts.threadRootPostId } : {}),
-      sourceMessageId: opts.postId,
-      ...(placeholderPostId ? { replyPostId: placeholderPostId } : {}),
-      agent: opts.defaultAgent,
-      senderAccount: opts.senderAccount,
-      startedAt: Date.now(),
-      stepCount: 0
-    }
-    await this.onRunStarted?.(runCtx)
-
-    await this.configStore
-      .appendAuditLog({
-        level: 'info',
-        category: 'teams',
-        actor: opts.senderAccount,
-        conversationId: opts.binding.id,
-        workspaceId,
-        terminalId: launchedTerminalId,
-        message: `Launched ${opts.defaultAgent} for Teams thread ${opts.threadRootPostId}`
-      })
-      .catch(() => {})
   }
 
   private async fetchPostChainSafe(
@@ -562,37 +318,11 @@ export class TeamsPostHandler {
     }
   }
 
-  private async isTerminalAlive(workspaceId: string, terminalId: string): Promise<boolean> {
-    if (!workspaceId || !terminalId) return false
-    try {
-      const { terminals } = await this.orca.host.call('terminal.list', { workspaceId })
-      return terminals.some((t) => t.id === terminalId)
-    } catch {
-      return false
-    }
-  }
-
-  private isSelfEvent(body: TuituiEventBody, postId: string): boolean {
-    if (this.botOwnPostIds.has(postId)) {
-      return true
-    }
-    return isSelfTuituiEvent(body, this.tuituiManager.getBotProfile())
-  }
-
   private rememberHandledPost(postId: string): void {
     this.handledPostIds.add(postId)
     if (this.handledPostIds.size > MAX_RECENT_HANDLED_POSTS) {
       const first = this.handledPostIds.values().next().value
       if (first) this.handledPostIds.delete(first)
-    }
-  }
-
-  private rememberBotOwnPost(postId: string): void {
-    this.botOwnPostIds.add(postId)
-    this.handledPostIds.add(postId)
-    if (this.botOwnPostIds.size > MAX_RECENT_HANDLED_POSTS) {
-      const first = this.botOwnPostIds.values().next().value
-      if (first) this.botOwnPostIds.delete(first)
     }
   }
 }

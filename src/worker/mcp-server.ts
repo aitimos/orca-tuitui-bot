@@ -6,7 +6,7 @@ import type { ConversationBinding, McpServerStatus, PluginSettings } from '../sh
 export const DEFAULT_MCP_PORT = 19471
 export const MCP_PROTOCOL_VERSION = '2025-03-26'
 export const MCP_SERVER_NAME = 'orca-tuitui-bot'
-export const MCP_SERVER_VERSION = '0.1.0'
+export const MCP_SERVER_VERSION = '0.2.0'
 
 const LOOPBACK_HOST = '127.0.0.1'
 const MAX_BODY_BYTES = 2 * 1024 * 1024 // 2 MiB
@@ -47,6 +47,7 @@ export interface McpServerDeps {
     teamId?: string
   ): Promise<boolean>
   isSensitivePath(filePath: string): boolean
+  onActivity?: () => void
   onAudit(
     summary: string,
     detail?: string,
@@ -1121,6 +1122,7 @@ export class TuituiMcpServer {
     try {
       switch (method) {
         case 'initialize': {
+          this.deps.onActivity?.()
           const sessionId = randomUUID()
           return {
             sessionId,
@@ -1140,10 +1142,12 @@ export class TuituiMcpServer {
         }
 
         case 'tools/list': {
+          this.deps.onActivity?.()
           return { response: makeRpcResult(id, { tools: MCP_TOOLS }) }
         }
 
         case 'tools/call': {
+          this.deps.onActivity?.()
           if (!isPlainObject(params)) {
             return {
               response: makeRpcError(
@@ -1220,7 +1224,8 @@ export class TuituiMcpServer {
   private async ensureTargetAllowed(
     kind: 'account' | 'group' | 'channel' | 'team',
     targetId: string,
-    teamId?: string
+    teamId?: string,
+    isPublicWrite = false
   ): Promise<void> {
     const settings = await this.deps.getSettings()
     this.enabled = settings.enableMcpServer
@@ -1228,6 +1233,16 @@ export class TuituiMcpServer {
 
     if (settings.mcpAllowAnyTarget === true) {
       return
+    }
+
+    if (
+      isPublicWrite &&
+      settings.groupReplyMode === 'owner-dm' &&
+      (kind === 'group' || kind === 'channel')
+    ) {
+      throw new ToolAccessError(
+        'Public group/channel sends are forbidden while groupReplyMode is owner-dm (enable mcpAllowAnyTarget to override)'
+      )
     }
 
     const allowed = await this.deps.isTargetAllowed(kind, targetId, teamId)
@@ -1265,7 +1280,9 @@ export class TuituiMcpServer {
     } catch (err) {
       const message = formatErrorMessage(err)
       const level =
-        err instanceof ToolAccessError || err instanceof ToolArgumentError
+        err instanceof ToolAccessError ||
+        err instanceof ToolArgumentError ||
+        (err instanceof Error && (err as { code?: string }).code === 'forbidden')
           ? 'warn'
           : 'error'
       await this.safeAudit(`MCP tool failed: ${toolName}`, message, level)
@@ -1301,7 +1318,7 @@ export class TuituiMcpServer {
         const text = requireNonEmptyString(args, 'text')
         const title = optionalString(args, 'title')
 
-        await this.ensureTargetAllowed(targetType, targetId)
+        await this.ensureTargetAllowed(targetType, targetId, undefined, targetType === 'group')
         this.ensureConnected()
 
         const result = await this.deps.sendMessage({
@@ -1323,7 +1340,7 @@ export class TuituiMcpServer {
         const targetId = requireNonEmptyString(args, 'targetId')
         const limit = optionalPositiveInt(args, 'limit', 1, 100)
 
-        await this.ensureTargetAllowed(targetType, targetId)
+        await this.ensureTargetAllowed(targetType, targetId, undefined, false)
         this.ensureConnected()
 
         const result = await this.deps.getChatHistory({
@@ -1346,7 +1363,7 @@ export class TuituiMcpServer {
         const parentId = optionalString(args, 'parentId')
         const tag = optionalString(args, 'tag')
 
-        await this.ensureTargetAllowed('channel', channelId, teamId)
+        await this.ensureTargetAllowed('channel', channelId, teamId, true)
         this.ensureConnected()
 
         const result = await this.deps.sendTeamsPost({
@@ -1369,7 +1386,7 @@ export class TuituiMcpServer {
         const channelId = requireNonEmptyString(args, 'channelId')
         const postId = requireNonEmptyString(args, 'postId')
 
-        await this.ensureTargetAllowed('channel', channelId, teamId)
+        await this.ensureTargetAllowed('channel', channelId, teamId, false)
         this.ensureConnected()
 
         const result = await this.deps.getTeamsPostChain({

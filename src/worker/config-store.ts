@@ -11,25 +11,34 @@ import {
   type ConnectionStatus,
   type ConversationBinding,
   type ConversationKind,
-  type DefaultAgentKind,
-  type DefaultTargetType,
   type DiagnosticsBundle,
+  type DiscoveredTarget,
+  type GroupReplyMode,
   type McpServerStatus,
-  type NotifyState,
   type OrcaBotRouteMeta,
   type PluginSettings,
-  type RouteMode,
+  type ReplyHandleBinding,
+  type RouteVerification,
   type ShortcutSyncStatus,
-  type TeamsThreadBinding,
   type WsTransitionEntry
 } from '../shared/types.js'
-import { parseAccessList } from './access-control.js'
-import { maskAppId, maskWebhookUrl, REDACTED, redactSecrets, truncateText } from './redact.js'
+import {
+  effectiveGroupMemberAllowlist,
+  effectiveGroupMemberChatIds,
+  parseAccessList,
+  parseGroupMemberAllowlist
+} from './access-control.js'
+import { canonicalChannelTargetKey } from './helpers.js'
+import { maskAppId, REDACTED, redactSecrets, truncateText } from './redact.js'
 
 export const STORAGE_KEY_BINDINGS = 'tuitui.bindings.v1'
 export const STORAGE_KEY_BOT_ROUTES = 'tuitui.botRoutes.v1'
-export const STORAGE_KEY_TEAMS_THREADS = 'tuitui.teamsThreads.v1'
 export const STORAGE_KEY_AUDIT_LOGS = 'tuitui.auditLogs.v1'
+export const STORAGE_KEY_CONVERSATIONS = 'tuitui.conversations.v1'
+export const STORAGE_KEY_REPLY_HANDLES = 'tuitui.replyHandles.v1'
+export const STORAGE_KEY_ROUTE_VERIFIED = 'tuitui.routeVerified.v1'
+export const STORAGE_KEY_DISCOVERED_TARGETS = 'tuitui.discoveredTargets.v1'
+export const STORAGE_KEY_SETUP = 'tuitui.setup.v1'
 
 export const SECRET_KEY_APP_SECRET = 'app_secret'
 export const SECRET_KEY_BOT_WEBHOOK_PREFIX = 'bot_webhook:'
@@ -37,24 +46,15 @@ export const SECRET_KEY_BOT_WEBHOOK_PREFIX = 'bot_webhook:'
 export const MAX_AUDIT_LOGS = 100
 export const MAX_WS_TRANSITIONS = 20
 export const MAX_API_ERRORS = 20
-export const DEFAULT_MAX_TEAMS_THREADS = 200
-export const DEFAULT_TEAMS_THREAD_TTL_MS = 7 * 24 * 60 * 60 * 1000
+export const MAX_PERSISTED_CONVERSATIONS = 500
+export const MAX_PERSISTED_REPLY_HANDLES = 500
+export const MAX_ROUTE_VERIFICATIONS = 64
+export const MAX_DISCOVERED_TARGETS = 30
+export const DISCOVERY_MIN_INTERVAL_MS = 60_000
 
 const VALID_ACCESS_MODES = new Set<AccessMode>(['allowlist', 'open'])
-const VALID_DEFAULT_AGENTS = new Set<DefaultAgentKind>([
-  'claude',
-  'codex',
-  'gemini',
-  'antigravity',
-  'opencode',
-  'cursor',
-  'kimi',
-  'qwen-code'
-])
-const VALID_TARGET_TYPES = new Set<DefaultTargetType>(['none', 'account', 'group'])
+const VALID_GROUP_REPLY_MODES = new Set<GroupReplyMode>(['in-place', 'owner-dm'])
 const VALID_CONVERSATION_KINDS = new Set<ConversationKind>(['direct', 'group', 'channel'])
-const VALID_ROUTE_MODES = new Set<RouteMode>(['workspace', 'orca-bot'])
-const VALID_NOTIFY_STATES = new Set<NotifyState>(['blocked', 'waiting', 'done'])
 
 export type ConfigStoreOrcaDeps = Pick<
   OrcaWorkerApi,
@@ -64,6 +64,22 @@ export type ConfigStoreOrcaDeps = Pick<
 export type AuditLogInput = Omit<AuditLogEntry, 'id' | 'timestamp'> & {
   id?: string
   timestamp?: number
+}
+
+export interface PersistedConversationRef {
+  conversationKey: string
+  kind: ConversationKind
+  targetId: string
+  teamId?: string
+  parentPostId?: string
+  chatName: string
+  botName: string
+  appScope: string
+  updatedAt: number
+}
+
+export interface SetupMetaState {
+  mcpLastSeenAt?: number
 }
 
 export interface DiagnosticsMetadata {
@@ -86,8 +102,36 @@ export function makeBindingId(
   return `${kind}:${cleanTarget}`
 }
 
+export function makeDiscoveredTargetId(
+  kind: 'group' | 'channel',
+  targetId: string,
+  teamId?: string
+): string {
+  if (kind === 'channel') {
+    const cleanTeam = teamId?.trim() ?? ''
+    return cleanTeam ? `channel:${cleanTeam}:${targetId.trim()}` : `channel:${targetId.trim()}`
+  }
+  return `group:${targetId.trim()}`
+}
+
 export function botWebhookSecretKey(botName: string): string {
   return `${SECRET_KEY_BOT_WEBHOOK_PREFIX}${botName.trim()}`
+}
+
+export function appendAllowlistEntry(raw: string, entry: string): string {
+  const cleanEntry = entry.trim()
+  if (!cleanEntry) return raw
+  const list = parseAccessList(raw)
+  if (list.some((item) => item === cleanEntry)) {
+    return list.join('\n')
+  }
+  return [...list, cleanEntry].join('\n')
+}
+
+export function removeAllowlistEntry(raw: string, entry: string): string {
+  const cleanEntry = entry.trim()
+  const list = parseAccessList(raw)
+  return list.filter((item) => item !== cleanEntry).join('\n')
 }
 
 function toJsonValue(value: unknown): JsonValue {
@@ -115,10 +159,6 @@ function escapeRegExp(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-/**
- * Strips secrets and known PII identifiers (usernames, target IDs, raw AppID) from
- * strings included in an exported diagnostics bundle.
- */
 function redactDiagnosticsString(
   text: string,
   secrets: readonly string[],
@@ -150,6 +190,7 @@ export class ConfigStore {
   private readonly apiErrors: ApiErrorEntry[] = []
   private readonly auditListeners = new Set<(entry: AuditLogEntry) => void>()
   private readonly cachedSecrets = new Set<string>()
+  private readonly lastDiscoveryAt = new Map<string, number>()
   private auditWriteChain: Promise<void> = Promise.resolve()
 
   constructor(orca: ConfigStoreOrcaDeps) {
@@ -168,23 +209,16 @@ export class ConfigStore {
       ? (accessModeRaw as AccessMode)
       : DEFAULT_PLUGIN_SETTINGS.accessMode
 
-    const defaultAgentRaw = readString(raw, 'defaultAgent', DEFAULT_PLUGIN_SETTINGS.defaultAgent)
-    const defaultAgent: DefaultAgentKind = VALID_DEFAULT_AGENTS.has(
-      defaultAgentRaw as DefaultAgentKind
-    )
-      ? (defaultAgentRaw as DefaultAgentKind)
-      : DEFAULT_PLUGIN_SETTINGS.defaultAgent
-
-    const targetTypeRaw = readString(
+    const groupReplyModeRaw = readString(
       raw,
-      'defaultTargetType',
-      DEFAULT_PLUGIN_SETTINGS.defaultTargetType
+      'groupReplyMode',
+      DEFAULT_PLUGIN_SETTINGS.groupReplyMode
     )
-    const defaultTargetType: DefaultTargetType = VALID_TARGET_TYPES.has(
-      targetTypeRaw as DefaultTargetType
+    const groupReplyMode: GroupReplyMode = VALID_GROUP_REPLY_MODES.has(
+      groupReplyModeRaw as GroupReplyMode
     )
-      ? (targetTypeRaw as DefaultTargetType)
-      : DEFAULT_PLUGIN_SETTINGS.defaultTargetType
+      ? (groupReplyModeRaw as GroupReplyMode)
+      : DEFAULT_PLUGIN_SETTINGS.groupReplyMode
 
     return {
       appId: readString(raw, 'appId', DEFAULT_PLUGIN_SETTINGS.appId).trim(),
@@ -195,6 +229,7 @@ export class ConfigStore {
         readString(raw, 'wsBaseUrl', DEFAULT_PLUGIN_SETTINGS.wsBaseUrl).trim() ||
         DEFAULT_PLUGIN_SETTINGS.wsBaseUrl,
       autoConnect: readBoolean(raw, 'autoConnect', DEFAULT_PLUGIN_SETTINGS.autoConnect),
+      defaultBotName: readString(raw, 'defaultBotName', DEFAULT_PLUGIN_SETTINGS.defaultBotName).trim(),
       accessMode,
       adminAccounts: readString(raw, 'adminAccounts', DEFAULT_PLUGIN_SETTINGS.adminAccounts),
       allowedAccounts: readString(raw, 'allowedAccounts', DEFAULT_PLUGIN_SETTINGS.allowedAccounts),
@@ -204,24 +239,21 @@ export class ConfigStore {
         'allowedTeamsChannels',
         DEFAULT_PLUGIN_SETTINGS.allowedTeamsChannels
       ),
-      defaultAgent,
-      defaultTargetType,
-      defaultTargetId: readString(
+      groupReplyMode,
+      groupMemberChatIds: readString(
         raw,
-        'defaultTargetId',
-        DEFAULT_PLUGIN_SETTINGS.defaultTargetId
-      ).trim(),
-      notifyOnBlocked: readBoolean(raw, 'notifyOnBlocked', DEFAULT_PLUGIN_SETTINGS.notifyOnBlocked),
-      notifyOnDone: readBoolean(raw, 'notifyOnDone', DEFAULT_PLUGIN_SETTINGS.notifyOnDone),
-      notifyOnWorkspace: readBoolean(
-        raw,
-        'notifyOnWorkspace',
-        DEFAULT_PLUGIN_SETTINGS.notifyOnWorkspace
+        'groupMemberChatIds',
+        DEFAULT_PLUGIN_SETTINGS.groupMemberChatIds
       ),
-      enableAgentReport: readBoolean(
+      groupMemberAllowlist: readString(
         raw,
-        'enableAgentReport',
-        DEFAULT_PLUGIN_SETTINGS.enableAgentReport
+        'groupMemberAllowlist',
+        DEFAULT_PLUGIN_SETTINGS.groupMemberAllowlist
+      ),
+      allowOwnerInUnlistedGroups: readBoolean(
+        raw,
+        'allowOwnerInUnlistedGroups',
+        DEFAULT_PLUGIN_SETTINGS.allowOwnerInUnlistedGroups
       ),
       recentGroupContextLimit: clampInt(
         raw.recentGroupContextLimit,
@@ -234,6 +266,11 @@ export class ConfigStore {
         DEFAULT_PLUGIN_SETTINGS.botRequestTimeoutSec,
         15,
         3600
+      ),
+      enableAgentReport: readBoolean(
+        raw,
+        'enableAgentReport',
+        DEFAULT_PLUGIN_SETTINGS.enableAgentReport
       ),
       enableMcpServer: readBoolean(raw, 'enableMcpServer', DEFAULT_PLUGIN_SETTINGS.enableMcpServer),
       mcpPort: clampInt(raw.mcpPort, DEFAULT_PLUGIN_SETTINGS.mcpPort, 1024, 65535),
@@ -290,18 +327,6 @@ export class ConfigStore {
   async hasAppSecret(): Promise<boolean> {
     const secret = await this.getAppSecret().catch(() => null)
     return Boolean(secret && secret.length > 0)
-  }
-
-  async getSecretsProtection(): Promise<'os-keyring' | 'unavailable'> {
-    try {
-      if (!this.orca.host.has('secrets.protection')) {
-        return 'unavailable'
-      }
-      const res = await this.orca.host.call('secrets.protection')
-      return res?.status === 'os-keyring' ? 'os-keyring' : 'unavailable'
-    } catch {
-      return 'unavailable'
-    }
   }
 
   async getBotWebhookUrl(botName: string): Promise<string | null> {
@@ -396,23 +421,13 @@ export class ConfigStore {
   ): Promise<ConversationBinding[]> {
     const id = input.id?.trim() || makeBindingId(input.kind, input.targetId, input.teamId)
     const now = Date.now()
-    const notifyStates = Array.isArray(input.notifyStates)
-      ? input.notifyStates.filter((s): s is NotifyState => VALID_NOTIFY_STATES.has(s))
-      : (['blocked', 'waiting', 'done'] as NotifyState[])
-
     const record: ConversationBinding = {
       id,
       kind: input.kind,
       targetId: input.targetId.trim(),
       ...(input.teamId ? { teamId: input.teamId.trim() } : {}),
       label: input.label.trim() || input.targetId.trim(),
-      mode: input.mode,
-      ...(input.workspaceId ? { workspaceId: input.workspaceId } : {}),
-      ...(input.workspaceName ? { workspaceName: input.workspaceName } : {}),
-      ...(input.defaultAgent ? { defaultAgent: input.defaultAgent } : {}),
-      ...(input.activeTerminalId !== undefined ? { activeTerminalId: input.activeTerminalId } : {}),
-      notifyStates,
-      ...(input.botName ? { botName: input.botName.trim() } : {}),
+      botName: input.botName.trim(),
       ...(input.autoReplyTeamsPost !== undefined
         ? { autoReplyTeamsPost: input.autoReplyTeamsPost }
         : {}),
@@ -453,32 +468,13 @@ export class ConfigStore {
     if (exact) return exact
     if (kind === 'channel') {
       return list.find(
-        (b) => b.kind === 'channel' && b.targetId === targetId.trim() && (!teamId || !b.teamId || b.teamId === teamId.trim())
+        (b) =>
+          b.kind === 'channel' &&
+          b.targetId === targetId.trim() &&
+          (!teamId || !b.teamId || b.teamId === teamId.trim())
       )
     }
     return undefined
-  }
-
-  async findBindingsByWorkspace(workspaceId: string): Promise<ConversationBinding[]> {
-    const list = await this.listBindings()
-    return list.filter((b) => b.mode === 'workspace' && b.workspaceId === workspaceId)
-  }
-
-  async updateBindingActiveTerminal(
-    bindingId: string,
-    terminalId: string | null
-  ): Promise<ConversationBinding | undefined> {
-    const list = await this.listBindings()
-    const idx = list.findIndex((b) => b.id === bindingId)
-    if (idx < 0) return undefined
-    const updated: ConversationBinding = {
-      ...list[idx],
-      activeTerminalId: terminalId,
-      updatedAt: Date.now()
-    }
-    list[idx] = updated
-    await this.orca.storage.set(STORAGE_KEY_BINDINGS, toJsonValue(list))
-    return updated
   }
 
   // ---------------------------------------------------------------------------
@@ -533,84 +529,176 @@ export class ConfigStore {
   }
 
   // ---------------------------------------------------------------------------
-  // Teams Threads (tuitui.teamsThreads.v1)
+  // Persisted Conversations & Private Reply Handles
   // ---------------------------------------------------------------------------
 
-  async listTeamsThreads(): Promise<TeamsThreadBinding[]> {
-    const raw = await this.orca.storage.get(STORAGE_KEY_TEAMS_THREADS)
+  async listPersistedConversations(): Promise<PersistedConversationRef[]> {
+    const raw = await this.orca.storage.get(STORAGE_KEY_CONVERSATIONS)
     if (!Array.isArray(raw)) return []
-    const result: TeamsThreadBinding[] = []
+    const result: PersistedConversationRef[] = []
     for (const item of raw) {
-      const parsed = normalizeTeamsThread(item)
+      const parsed = normalizePersistedConversation(item)
       if (parsed) result.push(parsed)
     }
     return result
   }
 
-  async upsertTeamsThread(
-    input: Omit<TeamsThreadBinding, 'createdAt' | 'updatedAt'> & {
-      createdAt?: number
-      updatedAt?: number
-    }
-  ): Promise<TeamsThreadBinding> {
-    const list = await this.listTeamsThreads()
-    const now = Date.now()
-    const idx = list.findIndex((t) => t.postId === input.postId)
-    const existing = idx >= 0 ? list[idx] : undefined
-    const record: TeamsThreadBinding = {
-      postId: input.postId,
-      teamId: input.teamId,
-      channelId: input.channelId,
-      bindingId: input.bindingId,
-      workspaceId: input.workspaceId,
-      terminalId: input.terminalId,
-      ...(input.replyPostId ? { replyPostId: input.replyPostId } : {}),
-      ...(input.agent ? { agent: input.agent } : {}),
-      createdAt: input.createdAt ?? existing?.createdAt ?? now,
-      updatedAt: input.updatedAt ?? now
-    }
-
-    if (idx >= 0) {
-      list[idx] = record
-    } else {
-      list.push(record)
-    }
-
-    // Keep bounded
-    if (list.length > DEFAULT_MAX_TEAMS_THREADS) {
-      list.sort((a, b) => b.updatedAt - a.updatedAt)
-      list.length = DEFAULT_MAX_TEAMS_THREADS
-    }
-
-    await this.orca.storage.set(STORAGE_KEY_TEAMS_THREADS, toJsonValue(list))
-    return record
-  }
-
-  async findTeamsThread(postId: string): Promise<TeamsThreadBinding | undefined> {
-    const list = await this.listTeamsThreads()
-    return list.find((t) => t.postId === postId)
-  }
-
-  async findTeamsThreadByTerminal(terminalId: string): Promise<TeamsThreadBinding | undefined> {
-    const list = await this.listTeamsThreads()
-    return list.find((t) => t.terminalId === terminalId)
-  }
-
-  async pruneTeamsThreads(
-    maxAgeMs = DEFAULT_TEAMS_THREAD_TTL_MS,
-    maxEntries = DEFAULT_MAX_TEAMS_THREADS
-  ): Promise<number> {
-    const list = await this.listTeamsThreads()
-    const cutoff = Date.now() - maxAgeMs
-    const kept = list
-      .filter((t) => t.updatedAt >= cutoff)
+  async savePersistedConversations(items: readonly PersistedConversationRef[]): Promise<void> {
+    const sorted = [...items]
       .sort((a, b) => b.updatedAt - a.updatedAt)
-      .slice(0, Math.max(0, maxEntries))
-    const removed = list.length - kept.length
-    if (removed > 0) {
-      await this.orca.storage.set(STORAGE_KEY_TEAMS_THREADS, toJsonValue(kept))
+      .slice(0, MAX_PERSISTED_CONVERSATIONS)
+    await this.orca.storage.set(STORAGE_KEY_CONVERSATIONS, toJsonValue(sorted))
+  }
+
+  async listReplyHandles(): Promise<ReplyHandleBinding[]> {
+    const raw = await this.orca.storage.get(STORAGE_KEY_REPLY_HANDLES)
+    if (!Array.isArray(raw)) return []
+    const result: ReplyHandleBinding[] = []
+    for (const item of raw) {
+      const parsed = normalizeReplyHandle(item)
+      if (parsed) result.push(parsed)
     }
-    return removed
+    return result
+  }
+
+  async saveReplyHandles(items: readonly ReplyHandleBinding[]): Promise<void> {
+    const sorted = [...items]
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, MAX_PERSISTED_REPLY_HANDLES)
+    await this.orca.storage.set(STORAGE_KEY_REPLY_HANDLES, toJsonValue(sorted))
+  }
+
+  // ---------------------------------------------------------------------------
+  // Route Verifications (tuitui.routeVerified.v1)
+  // ---------------------------------------------------------------------------
+
+  async listRouteVerifications(): Promise<RouteVerification[]> {
+    const raw = await this.orca.storage.get(STORAGE_KEY_ROUTE_VERIFIED)
+    if (!Array.isArray(raw)) return []
+    const result: RouteVerification[] = []
+    for (const item of raw) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+      const rec = item as Record<string, unknown>
+      if (typeof rec.key === 'string' && typeof rec.verifiedAt === 'string') {
+        result.push({
+          key: rec.key,
+          verifiedAt: rec.verifiedAt,
+          ...(typeof rec.botName === 'string' ? { botName: rec.botName } : {})
+        })
+      }
+    }
+    return result
+  }
+
+  async recordRouteVerification(key: string, botName?: string): Promise<RouteVerification[]> {
+    const cleanKey = key.trim()
+    if (!cleanKey) return this.listRouteVerifications()
+    const list = await this.listRouteVerifications()
+    const nowIso = new Date().toISOString()
+    const next: RouteVerification[] = [
+      { key: cleanKey, verifiedAt: nowIso, ...(botName ? { botName } : {}) },
+      ...list.filter((item) => item.key !== cleanKey)
+    ].slice(0, MAX_ROUTE_VERIFICATIONS)
+    await this.orca.storage.set(STORAGE_KEY_ROUTE_VERIFIED, toJsonValue(next))
+    return next
+  }
+
+  // ---------------------------------------------------------------------------
+  // Discovered Groups & Teams Channels (tuitui.discoveredTargets.v1)
+  // ---------------------------------------------------------------------------
+
+  async listDiscoveredTargets(): Promise<DiscoveredTarget[]> {
+    const raw = await this.orca.storage.get(STORAGE_KEY_DISCOVERED_TARGETS)
+    if (!Array.isArray(raw)) return []
+    const result: DiscoveredTarget[] = []
+    for (const item of raw) {
+      const parsed = normalizeDiscoveredTarget(item)
+      if (parsed) result.push(parsed)
+    }
+    return result.sort((a, b) => b.lastSeenAt - a.lastSeenAt)
+  }
+
+  /**
+   * Records a non-allowlisted group or Teams channel where `@bot` was seen.
+   * Stores ONLY metadata (never message content or sender identities) with a 60s dedupe window.
+   */
+  async recordDiscoveredTarget(input: {
+    kind: 'group' | 'channel'
+    targetId: string
+    teamId?: string
+    name?: string
+    adminMentioned?: boolean
+    now?: number
+  }): Promise<DiscoveredTarget[]> {
+    const cleanTarget = input.targetId.trim()
+    const cleanTeam = input.teamId?.trim() || undefined
+    if (!cleanTarget) return this.listDiscoveredTargets()
+
+    const id = makeDiscoveredTargetId(input.kind, cleanTarget, cleanTeam)
+    const now = input.now ?? Date.now()
+    const prevSeen = this.lastDiscoveryAt.get(id)
+    if (prevSeen !== undefined && now - prevSeen < DISCOVERY_MIN_INTERVAL_MS) {
+      return this.listDiscoveredTargets()
+    }
+    this.lastDiscoveryAt.set(id, now)
+
+    const list = await this.listDiscoveredTargets()
+    const existing = list.find((item) => item.id === id)
+    const safeName = input.name?.trim()
+      ? truncateText(input.name.trim(), 120, 'head').text
+      : existing?.name
+
+    const updated: DiscoveredTarget = {
+      id,
+      kind: input.kind,
+      targetId: cleanTarget,
+      ...(cleanTeam ? { teamId: cleanTeam } : {}),
+      ...(safeName ? { name: safeName } : {}),
+      firstSeenAt: existing?.firstSeenAt ?? now,
+      lastSeenAt: now,
+      mentions: (existing?.mentions ?? 0) + 1,
+      ...(existing?.adminMentioned || input.adminMentioned ? { adminMentioned: true } : {})
+    }
+
+    const next = [updated, ...list.filter((item) => item.id !== id)]
+      .sort((a, b) => b.lastSeenAt - a.lastSeenAt)
+      .slice(0, MAX_DISCOVERED_TARGETS)
+    await this.orca.storage.set(STORAGE_KEY_DISCOVERED_TARGETS, toJsonValue(next))
+    return next
+  }
+
+  async removeDiscoveredTarget(id: string): Promise<DiscoveredTarget[]> {
+    const cleanId = id.trim()
+    this.lastDiscoveryAt.delete(cleanId)
+    const list = await this.listDiscoveredTargets()
+    const next = list.filter((item) => item.id !== cleanId)
+    await this.orca.storage.set(STORAGE_KEY_DISCOVERED_TARGETS, toJsonValue(next))
+    return next
+  }
+
+  // ---------------------------------------------------------------------------
+  // Setup Meta (tuitui.setup.v1)
+  // ---------------------------------------------------------------------------
+
+  async getSetupMeta(): Promise<SetupMetaState> {
+    const raw = await this.orca.storage.get(STORAGE_KEY_SETUP)
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+    const rec = raw as Record<string, unknown>
+    return {
+      ...(typeof rec.mcpLastSeenAt === 'number' && Number.isFinite(rec.mcpLastSeenAt)
+        ? { mcpLastSeenAt: rec.mcpLastSeenAt }
+        : {})
+    }
+  }
+
+  async updateSetupMeta(patch: Partial<SetupMetaState>): Promise<SetupMetaState> {
+    const current = await this.getSetupMeta()
+    const next: SetupMetaState = {
+      ...current,
+      ...patch
+    }
+    await this.orca.storage.set(STORAGE_KEY_SETUP, toJsonValue(next))
+    return next
   }
 
   // ---------------------------------------------------------------------------
@@ -655,8 +743,6 @@ export class ConfigStore {
       message: safeMessage,
       ...(input.actor ? { actor: input.actor } : {}),
       ...(input.conversationId ? { conversationId: input.conversationId } : {}),
-      ...(input.workspaceId ? { workspaceId: input.workspaceId } : {}),
-      ...(input.terminalId ? { terminalId: input.terminalId } : {}),
       ...(safeDetail !== undefined ? { detail: safeDetail } : {})
     }
 
@@ -666,7 +752,6 @@ export class ConfigStore {
       const trimmed = logs.length > MAX_AUDIT_LOGS ? logs.slice(logs.length - MAX_AUDIT_LOGS) : logs
       await this.orca.storage.set(STORAGE_KEY_AUDIT_LOGS, toJsonValue(trimmed))
     })
-    // Ensure a failed write never permanently poisons the chain
     this.auditWriteChain = writeTask.catch(() => {})
     await writeTask
 
@@ -734,16 +819,31 @@ export class ConfigStore {
 
   /**
    * Builds a strictly redacted diagnostics bundle: zero secrets, zero message contents,
-   * and zero usernames/accounts.
+   * and zero raw group/channel/user identifiers.
    */
   async buildDiagnosticsBundle(meta: DiagnosticsMetadata): Promise<DiagnosticsBundle> {
-    const [settings, hasSecret, secrets, bindings, botRoutes, auditLogs] = await Promise.all([
+    const [
+      settings,
+      hasSecret,
+      secrets,
+      bindings,
+      botRoutes,
+      auditLogs,
+      discoveredTargets,
+      verifications,
+      conversations,
+      replyHandles
+    ] = await Promise.all([
       this.getSettings(),
       this.hasAppSecret(),
       this.getAllDynamicSecrets(),
       this.listBindings(),
       this.listBotRoutes(),
-      this.listAuditLogs()
+      this.listAuditLogs(),
+      this.listDiscoveredTargets(),
+      this.listRouteVerifications(),
+      this.listPersistedConversations(),
+      this.listReplyHandles()
     ])
 
     const redactedBotProfile: BotProfile | null = meta.botProfile
@@ -760,16 +860,22 @@ export class ConfigStore {
     const allowedAccountList = parseAccessList(settings.allowedAccounts)
     const allowedGroupList = parseAccessList(settings.allowedGroups)
     const allowedChannelList = parseAccessList(settings.allowedTeamsChannels)
+    const memberChats = effectiveGroupMemberChatIds(settings)
+    const memberAllowlistRaw = parseGroupMemberAllowlist(settings.groupMemberAllowlist)
+    const memberAllowlistEffective = effectiveGroupMemberAllowlist(settings)
 
     const piiTokens: string[] = [
       settings.appId,
-      settings.defaultTargetId,
       meta.botProfile?.appId ?? '',
       meta.botProfile?.account ?? '',
       ...adminList,
       ...allowedAccountList,
       ...allowedGroupList,
       ...allowedChannelList,
+      ...parseAccessList(settings.groupMemberChatIds),
+      ...Object.keys(memberAllowlistRaw),
+      ...Object.values(memberAllowlistRaw).flat(),
+      ...discoveredTargets.flatMap((d) => [d.targetId, d.teamId ?? '', d.name ?? '']),
       ...bindings.flatMap((b) => [b.targetId, b.teamId ?? '', b.label]),
       ...auditLogs.flatMap((log) => [log.actor ?? '', log.conversationId ?? ''])
     ].filter((t) => t.trim().length >= 2)
@@ -788,15 +894,29 @@ export class ConfigStore {
         : {})
     }
 
-    // Strip actor, conversationId, and free-form detail (may carry user content) and redact all PII/secrets
     const safeAuditLogs: AuditLogEntry[] = auditLogs.map((log) => ({
       id: log.id,
       timestamp: log.timestamp,
       level: log.level,
       category: log.category,
-      message: redactDiagnosticsString(log.message, secrets, piiTokens),
-      ...(log.workspaceId ? { workspaceId: log.workspaceId } : {}),
-      ...(log.terminalId ? { terminalId: log.terminalId } : {})
+      message: redactDiagnosticsString(log.message, secrets, piiTokens)
+    }))
+
+    const safeWsTransitions: WsTransitionEntry[] = this.wsTransitions.map((entry) => ({
+      timestamp: entry.timestamp,
+      from: entry.from,
+      to: entry.to,
+      ...(entry.reason
+        ? { reason: redactDiagnosticsString(entry.reason, secrets, piiTokens) }
+        : {})
+    }))
+
+    const safeApiErrors: ApiErrorEntry[] = this.apiErrors.map((entry) => ({
+      timestamp: entry.timestamp,
+      operation: entry.operation,
+      ...(entry.statusCode !== undefined ? { statusCode: entry.statusCode } : {}),
+      ...(entry.code !== undefined ? { code: entry.code } : {}),
+      message: redactDiagnosticsString(entry.message, secrets, piiTokens)
     }))
 
     return {
@@ -809,75 +929,61 @@ export class ConfigStore {
       wsBaseUrl: settings.wsBaseUrl,
       botProfile: redactedBotProfile,
       accessMode: settings.accessMode,
+      groupReplyMode: settings.groupReplyMode,
+      allowOwnerInUnlistedGroups: settings.allowOwnerInUnlistedGroups,
       adminCount: adminList.length,
       allowedAccountCount: allowedAccountList.length,
       allowedGroupCount: allowedGroupList.length,
       allowedTeamsChannelCount: allowedChannelList.length,
+      groupMemberChatCount: memberChats.length,
+      groupMemberAllowlistGroupCount: Object.keys(memberAllowlistEffective).length,
+      discoveredTargetCount: discoveredTargets.length,
+      verifiedRouteCount: verifications.length,
+      persistedConversationCount: conversations.length,
+      replyHandleCount: replyHandles.length,
       bindingCount: bindings.length,
       bindingsSummary: bindings.map((b) => ({
         id: redactBindingIdForDiagnostics(b),
         kind: b.kind,
-        mode: b.mode,
-        ...(b.workspaceId ? { workspaceId: b.workspaceId } : {}),
-        ...(b.botName ? { botName: b.botName } : {}),
-        notifyStates: [...b.notifyStates]
+        botName: b.botName
       })),
       botRouteCount: botRoutes.length,
       botRoutesSummary: botRoutes.map((r) => ({
         name: r.name,
         enabled: r.enabled,
-        webhookPreview: r.webhookPreview.includes('****')
-          ? r.webhookPreview
-          : maskWebhookUrl(r.webhookPreview)
+        webhookPreview: r.webhookPreview
       })),
       mcpServer: redactedMcp,
       shortcutSync: redactedShortcuts,
-      wsTransitions: this.wsTransitions.map((t) => ({
-        ...t,
-        ...(t.reason ? { reason: redactDiagnosticsString(t.reason, secrets, piiTokens) } : {})
-      })),
-      recentApiErrors: this.apiErrors.map((e) => ({
-        ...e,
-        message: redactDiagnosticsString(e.message, secrets, piiTokens)
-      })),
+      wsTransitions: safeWsTransitions,
+      recentApiErrors: safeApiErrors,
       recentAuditLogs: safeAuditLogs
     }
   }
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
+// -----------------------------------------------------------------------------
+// Storage Normalizers
+// -----------------------------------------------------------------------------
+
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return typeof val === 'object' && val !== null && !Array.isArray(val)
 }
 
 function normalizeBinding(raw: unknown): ConversationBinding | null {
-  if (!isRecord(raw)) return null
+  if (!isPlainObject(raw)) return null
   if (typeof raw.id !== 'string' || typeof raw.targetId !== 'string') return null
   if (!VALID_CONVERSATION_KINDS.has(raw.kind as ConversationKind)) return null
-  if (!VALID_ROUTE_MODES.has(raw.mode as RouteMode)) return null
-  const notifyStates = Array.isArray(raw.notifyStates)
-    ? raw.notifyStates.filter((s): s is NotifyState => VALID_NOTIFY_STATES.has(s as NotifyState))
-    : (['blocked', 'waiting', 'done'] as NotifyState[])
+  const botName = typeof raw.botName === 'string' ? raw.botName.trim() : ''
+  if (!botName) return null
+
   return {
     id: raw.id,
     kind: raw.kind as ConversationKind,
     targetId: raw.targetId,
     ...(typeof raw.teamId === 'string' && raw.teamId ? { teamId: raw.teamId } : {}),
     label: typeof raw.label === 'string' && raw.label ? raw.label : raw.targetId,
-    mode: raw.mode as RouteMode,
-    ...(typeof raw.workspaceId === 'string' && raw.workspaceId
-      ? { workspaceId: raw.workspaceId }
-      : {}),
-    ...(typeof raw.workspaceName === 'string' && raw.workspaceName
-      ? { workspaceName: raw.workspaceName }
-      : {}),
-    ...(typeof raw.defaultAgent === 'string' && raw.defaultAgent
-      ? { defaultAgent: raw.defaultAgent }
-      : {}),
-    ...(typeof raw.activeTerminalId === 'string' || raw.activeTerminalId === null
-      ? { activeTerminalId: raw.activeTerminalId }
-      : {}),
-    notifyStates,
-    ...(typeof raw.botName === 'string' && raw.botName ? { botName: raw.botName } : {}),
+    botName,
     ...(typeof raw.autoReplyTeamsPost === 'boolean'
       ? { autoReplyTeamsPost: raw.autoReplyTeamsPost }
       : {}),
@@ -886,7 +992,7 @@ function normalizeBinding(raw: unknown): ConversationBinding | null {
 }
 
 function normalizeBotRoute(raw: unknown): OrcaBotRouteMeta | null {
-  if (!isRecord(raw)) return null
+  if (!isPlainObject(raw)) return null
   if (typeof raw.name !== 'string' || !raw.name.trim()) return null
   return {
     name: raw.name.trim(),
@@ -899,56 +1005,97 @@ function normalizeBotRoute(raw: unknown): OrcaBotRouteMeta | null {
   }
 }
 
-function normalizeTeamsThread(raw: unknown): TeamsThreadBinding | null {
-  if (!isRecord(raw)) return null
+function normalizePersistedConversation(raw: unknown): PersistedConversationRef | null {
+  if (!isPlainObject(raw)) return null
   if (
-    typeof raw.postId !== 'string' ||
-    typeof raw.teamId !== 'string' ||
-    typeof raw.channelId !== 'string' ||
-    typeof raw.bindingId !== 'string' ||
-    typeof raw.workspaceId !== 'string' ||
-    typeof raw.terminalId !== 'string'
+    typeof raw.conversationKey !== 'string' ||
+    typeof raw.targetId !== 'string' ||
+    typeof raw.botName !== 'string' ||
+    typeof raw.appScope !== 'string' ||
+    !VALID_CONVERSATION_KINDS.has(raw.kind as ConversationKind)
   ) {
     return null
   }
   return {
-    postId: raw.postId,
-    teamId: raw.teamId,
-    channelId: raw.channelId,
-    bindingId: raw.bindingId,
-    workspaceId: raw.workspaceId,
-    terminalId: raw.terminalId,
-    ...(typeof raw.replyPostId === 'string' && raw.replyPostId
-      ? { replyPostId: raw.replyPostId }
+    conversationKey: raw.conversationKey,
+    kind: raw.kind as ConversationKind,
+    targetId: raw.targetId,
+    ...(typeof raw.teamId === 'string' && raw.teamId ? { teamId: raw.teamId } : {}),
+    ...(typeof raw.parentPostId === 'string' && raw.parentPostId
+      ? { parentPostId: raw.parentPostId }
       : {}),
-    ...(typeof raw.agent === 'string' && raw.agent ? { agent: raw.agent } : {}),
-    createdAt: typeof raw.createdAt === 'number' ? raw.createdAt : Date.now(),
+    chatName: typeof raw.chatName === 'string' ? raw.chatName : (raw.kind as ConversationKind),
+    botName: raw.botName,
+    appScope: raw.appScope,
     updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : Date.now()
   }
 }
 
-const VALID_LOG_LEVELS = new Set<AuditLogLevel>(['info', 'warn', 'error'])
-const VALID_LOG_CATEGORIES = new Set<AuditLogCategory>([
-  'connection',
-  'auth',
-  'command',
-  'card',
-  'teams',
-  'agent',
-  'bot-bridge',
-  'mcp',
-  'system'
-])
+function normalizeReplyHandle(raw: unknown): ReplyHandleBinding | null {
+  if (!isPlainObject(raw)) return null
+  if (
+    typeof raw.conversationKey !== 'string' ||
+    raw.visibility !== 'owner-dm' ||
+    (raw.sourceKind !== 'group' && raw.sourceKind !== 'channel') ||
+    typeof raw.sourceTargetId !== 'string' ||
+    typeof raw.ownerAccount !== 'string' ||
+    typeof raw.pairingRevision !== 'string' ||
+    typeof raw.targetBot !== 'string'
+  ) {
+    return null
+  }
+  return {
+    conversationKey: raw.conversationKey,
+    visibility: 'owner-dm',
+    sourceKind: raw.sourceKind,
+    sourceTargetId: raw.sourceTargetId,
+    ...(typeof raw.sourceTeamId === 'string' && raw.sourceTeamId
+      ? { sourceTeamId: raw.sourceTeamId }
+      : {}),
+    ...(typeof raw.sourceParentPostId === 'string' && raw.sourceParentPostId
+      ? { sourceParentPostId: raw.sourceParentPostId }
+      : {}),
+    ...(typeof raw.sourceChatName === 'string' && raw.sourceChatName
+      ? { sourceChatName: raw.sourceChatName }
+      : {}),
+    ownerAccount: raw.ownerAccount,
+    pairingRevision: raw.pairingRevision,
+    targetBot: raw.targetBot,
+    updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : Date.now()
+  }
+}
+
+function normalizeDiscoveredTarget(raw: unknown): DiscoveredTarget | null {
+  if (!isPlainObject(raw)) return null
+  if (
+    typeof raw.id !== 'string' ||
+    (raw.kind !== 'group' && raw.kind !== 'channel') ||
+    typeof raw.targetId !== 'string'
+  ) {
+    return null
+  }
+  return {
+    id: raw.id,
+    kind: raw.kind,
+    targetId: raw.targetId,
+    ...(typeof raw.teamId === 'string' && raw.teamId ? { teamId: raw.teamId } : {}),
+    ...(typeof raw.name === 'string' && raw.name ? { name: raw.name } : {}),
+    firstSeenAt: typeof raw.firstSeenAt === 'number' ? raw.firstSeenAt : Date.now(),
+    lastSeenAt: typeof raw.lastSeenAt === 'number' ? raw.lastSeenAt : Date.now(),
+    mentions: typeof raw.mentions === 'number' && raw.mentions > 0 ? Math.trunc(raw.mentions) : 1,
+    ...(raw.adminMentioned === true ? { adminMentioned: true } : {})
+  }
+}
 
 function normalizeAuditLog(raw: unknown): AuditLogEntry | null {
-  if (!isRecord(raw)) return null
+  if (!isPlainObject(raw)) return null
   if (typeof raw.id !== 'string' || typeof raw.message !== 'string') return null
-  const level: AuditLogLevel = VALID_LOG_LEVELS.has(raw.level as AuditLogLevel)
-    ? (raw.level as AuditLogLevel)
-    : 'info'
-  const category: AuditLogCategory = VALID_LOG_CATEGORIES.has(raw.category as AuditLogCategory)
-    ? (raw.category as AuditLogCategory)
-    : 'system'
+  const level: AuditLogLevel =
+    raw.level === 'warn' || raw.level === 'error' ? raw.level : 'info'
+  const category = (typeof raw.category === 'string'
+    ? raw.category
+    : 'system') as AuditLogCategory
+
   return {
     id: raw.id,
     timestamp: typeof raw.timestamp === 'number' ? raw.timestamp : Date.now(),
@@ -957,8 +1104,8 @@ function normalizeAuditLog(raw: unknown): AuditLogEntry | null {
     message: raw.message,
     ...(typeof raw.actor === 'string' ? { actor: raw.actor } : {}),
     ...(typeof raw.conversationId === 'string' ? { conversationId: raw.conversationId } : {}),
-    ...(typeof raw.workspaceId === 'string' ? { workspaceId: raw.workspaceId } : {}),
-    ...(typeof raw.terminalId === 'string' ? { terminalId: raw.terminalId } : {}),
     ...(typeof raw.detail === 'string' ? { detail: raw.detail } : {})
   }
 }
+
+export { canonicalChannelTargetKey }

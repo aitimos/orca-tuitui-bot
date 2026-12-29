@@ -3,10 +3,11 @@ import type {
   BotProfile,
   ConversationBinding,
   DiagnosticsBundle,
+  GroupReplyMode,
   OrcaBotRouteMeta,
   PairingState,
   PluginStateSnapshot,
-  WorkspaceSummary
+  SelfCheckSnapshot
 } from './types.js'
 
 declare module 'orca' {
@@ -56,9 +57,51 @@ declare module 'orca' {
       input?: undefined
       output: PairingState
     }
-    'tuitui.listWorkspaces': {
-      input?: undefined
-      output: WorkspaceSummary[]
+    'tuitui.probeDm': {
+      input: {
+        adminAccount?: string
+      }
+      output:
+        | { ok: true; selfCheck: SelfCheckSnapshot }
+        | { ok: false; error: string; selfCheck?: SelfCheckSnapshot }
+    }
+    'tuitui.allowDiscoveredTarget': {
+      input: {
+        id: string
+      }
+      output: PluginStateSnapshot
+    }
+    'tuitui.dismissDiscoveredTarget': {
+      input: {
+        id: string
+      }
+      output: PluginStateSnapshot
+    }
+    'tuitui.setGroupReplyMode': {
+      input: {
+        mode: GroupReplyMode
+      }
+      output: PluginStateSnapshot
+    }
+    'tuitui.setGroupMemberAccess': {
+      input: {
+        targetId: string
+        enabled: boolean
+      }
+      output: PluginStateSnapshot
+    }
+    'tuitui.setGroupMemberAllowlist': {
+      input: {
+        targetId: string
+        accounts: string[]
+      }
+      output: PluginStateSnapshot
+    }
+    'tuitui.setOwnerUnlistedGroupAccess': {
+      input: {
+        enabled: boolean
+      }
+      output: PluginStateSnapshot
     }
     'tuitui.upsertBinding': {
       input: Omit<ConversationBinding, 'id' | 'updatedAt'> & { id?: string }
@@ -74,20 +117,13 @@ declare module 'orca' {
         webhookUrl?: string
         description?: string
         enabled: boolean
+        setDefault?: boolean
       }
       output: OrcaBotRouteMeta[]
     }
     'tuitui.removeBotRoute': {
       input: { name: string }
       output: OrcaBotRouteMeta[]
-    }
-    'tuitui.pushCurrentSummary': {
-      input?: undefined
-      output: {
-        ok: boolean
-        sentTo: number
-        error?: string
-      }
     }
     'tuitui.sendTestMessage': {
       input: {

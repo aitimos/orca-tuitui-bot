@@ -4,8 +4,8 @@
   "execution": "trusted-worker",
   "id": "tuitui-bot",
   "name": "Tuitui Bot",
-  "version": "0.1.0",
-  "description": "Bidirectional Tuitui (推推) integration for Orca: remote workspace/agent/terminal control, interactive cards, Agent step reporting, Teams post threads, Orca Bot webhook bridge, and built-in MCP server.",
+  "version": "0.2.0",
+  "description": "Lightweight Tuitui (推推) message bridge for Orca Bots over persistent WebSocket plus a built-in local Tuitui MCP server. No workspace or terminal access required.",
   "author": {
     "name": "aitimos",
     "url": "https://github.com/aitimos"
@@ -64,34 +64,9 @@
         "when": "global"
       },
       {
-        "id": "tuitui.pushSummary",
-        "title": "Tuitui: Push Focused Workspace Summary",
-        "when": "workspace"
-      },
-      {
         "id": "tuitui.exportDiagnostics",
         "title": "Tuitui: Export Redacted Diagnostics",
         "when": "global"
-      }
-    ],
-    "events": [
-      { "on": "agent.status.changed" },
-      { "on": "workspace.created" },
-      { "on": "workspace.removed" },
-      { "on": "workspace.changed" }
-    ],
-    "hooks": [
-      {
-        "event": "agent.prompt.before",
-        "onError": "pass"
-      },
-      {
-        "event": "agent.tool.before",
-        "onError": "pass"
-      },
-      {
-        "event": "agent.tool.after",
-        "onError": "pass"
       }
     ],
     "mcpServers": [
@@ -130,6 +105,14 @@
         "default": true
       },
       {
+        "key": "defaultBotName",
+        "type": "string",
+        "title": "Default Orca Bot Route",
+        "description": "Optional default Orca Bot route name used when a conversation has no dedicated binding and no /<BotName> prefix.",
+        "placeholder": "MyBot",
+        "default": ""
+      },
+      {
         "key": "accessMode",
         "type": "string",
         "title": "Access Control Mode",
@@ -151,7 +134,7 @@
         "key": "allowedAccounts",
         "type": "string",
         "title": "Allowed Operator Accounts",
-        "description": "Comma or newline separated Tuitui accounts allowed in direct chat or bound groups.",
+        "description": "Comma or newline separated Tuitui accounts allowed to message the bot.",
         "multiline": true,
         "default": ""
       },
@@ -167,70 +150,42 @@
         "key": "allowedTeamsChannels",
         "type": "string",
         "title": "Allowed Teams Channels",
-        "description": "Comma or newline separated Teams channel IDs (or teamId:channelId) allowed to trigger threads.",
+        "description": "Comma or newline separated Teams channel IDs (or teamId:channelId) allowed to trigger the bot.",
         "multiline": true,
         "default": ""
       },
       {
-        "key": "defaultAgent",
+        "key": "groupReplyMode",
         "type": "string",
-        "title": "Default CLI Agent",
-        "description": "Default CLI agent launched when a bound workspace has no active terminal.",
-        "enum": [
-          "claude",
-          "codex",
-          "gemini",
-          "antigravity",
-          "opencode",
-          "cursor",
-          "kimi",
-          "qwen-code"
-        ],
-        "default": "claude"
+        "title": "Group / Channel Reply Mode",
+        "description": "Where group and Teams channel replies go: reply in place (default) or privately to the triggering Admin's DM using an isolated priv_ reply handle.",
+        "enum": ["in-place", "owner-dm"],
+        "enumLabels": ["Reply in group / channel (default)", "Private reply in Owner DM"],
+        "default": "in-place"
       },
       {
-        "key": "defaultTargetType",
+        "key": "groupMemberChatIds",
         "type": "string",
-        "title": "Fallback Notification Target Type",
-        "description": "Optional global fallback target for notifications when a workspace has no dedicated binding.",
-        "enum": ["none", "account", "group"],
-        "enumLabels": ["Disabled", "Direct Account", "Group"],
-        "default": "none"
-      },
-      {
-        "key": "defaultTargetId",
-        "type": "string",
-        "title": "Fallback Notification Target ID",
-        "description": "Account or group ID used when Fallback Notification Target Type is enabled.",
+        "title": "Group Member Read-Only Groups / Channels",
+        "description": "Opt-in allowlisted group IDs or teamId:channelId (one per line) where non-owner members may @bot for read-only inline answers (disabled in owner-dm mode).",
+        "multiline": true,
         "default": ""
       },
       {
-        "key": "notifyOnBlocked",
-        "type": "boolean",
-        "title": "Notify When Agent Blocked / Waiting",
-        "description": "Send an interactive approval/reply card when an agent needs human input.",
-        "default": true
+        "key": "groupMemberAllowlist",
+        "type": "string",
+        "title": "Group Member Read-Only Allowlist",
+        "description": "Opt-in per-target member allowlist, one '<groupId or teamId:channelId> = account1, account2' per line (only effective for allowlisted targets in in-place mode).",
+        "multiline": true,
+        "placeholder": "group_123 = alice, bob",
+        "default": ""
       },
       {
-        "key": "notifyOnDone",
+        "key": "allowOwnerInUnlistedGroups",
         "type": "boolean",
-        "title": "Notify When Agent Done",
-        "description": "Send a completion summary (with .log attachment if long) when an agent finishes.",
-        "default": true
-      },
-      {
-        "key": "notifyOnWorkspace",
-        "type": "boolean",
-        "title": "Notify on Workspace Create / Remove",
-        "description": "Send notifications to the fallback target when workspaces are created or removed.",
+        "title": "Owner @bot in Unlisted Groups / Channels",
+        "description": "Opt-in: allow Admins to @bot for a one-off answer in non-allowlisted groups or Teams channels without adding them to the allowlist.",
         "default": false
-      },
-      {
-        "key": "enableAgentReport",
-        "type": "boolean",
-        "title": "Enable Agent Step Reporting (/openclaw/report)",
-        "description": "Report intermediate prompt and tool execution steps for Tuitui-triggered agent runs.",
-        "default": true
       },
       {
         "key": "recentGroupContextLimit",
@@ -249,6 +204,13 @@
         "default": 600,
         "minimum": 15,
         "maximum": 3600
+      },
+      {
+        "key": "enableAgentReport",
+        "type": "boolean",
+        "title": "Enable Tuitui Agent Progress Reporting (/openclaw/report)",
+        "description": "Report message received, progress updates, and completion events to Tuitui's native Agent panel.",
+        "default": true
       },
       {
         "key": "enableMcpServer",
@@ -276,16 +238,6 @@
     ]
   },
   "capabilities": [
-    { "kind": "workspace:read" },
-    { "kind": "workspace:write" },
-    { "kind": "workspace:create" },
-    { "kind": "agent:read" },
-    { "kind": "agent:launch" },
-    { "kind": "terminal:send" },
-    { "kind": "terminal:read" },
-    { "kind": "automation:read" },
-    { "kind": "automation:write" },
-    { "kind": "history:read" },
     { "kind": "notifications:show" },
     { "kind": "storage:own" },
     { "kind": "settings:own" },

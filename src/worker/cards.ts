@@ -6,80 +6,20 @@ import type {
 import type {
   InteractiveCardActionPayload,
   InteractiveCardActionType,
-  WorkspaceSummary
+  OrcaBotRouteMeta
 } from '../shared/types.js'
-import { formatDuration, resolveOutcomeStyle } from './helpers.js'
 import { redactSecrets, stripAnsi, truncateText } from './redact.js'
 
 const VALID_ACTION_TYPES = new Set<InteractiveCardActionType>([
-  'reply',
-  'reply_input',
-  'read',
-  'select_term',
-  'bind_ws',
-  'resume_session',
-  'toggle_auto',
-  'bot_choice'
+  'bot_choice',
+  'bind_bot',
+  'self_check'
 ])
 
 const ACTION_ALIAS_MAP: Readonly<Record<string, InteractiveCardActionType>> = {
-  bind: 'bind_ws',
-  resume: 'resume_session',
-  auto_toggle: 'toggle_auto',
-  bot_answer: 'bot_choice'
-}
-
-export interface BlockedAgentCardOptions {
-  workspaceName: string
-  workspaceId?: string
-  terminalId: string
-  agent?: string | null
-  state?: 'blocked' | 'waiting'
-  tailOutput?: string
-  dynamicSecrets?: readonly string[]
-}
-
-export interface AgentDoneCardOptions {
-  workspaceName: string
-  terminalId: string
-  agent?: string | null
-  outcome?: string
-  durationMs?: number
-  summary?: string
-  attachedLogFilename?: string
-  dynamicSecrets?: readonly string[]
-}
-
-export interface PickerTerminalOption {
-  terminalId: string
-  title?: string | null
-  agent?: string | null
-  state?: string
-}
-
-export interface MultiTerminalPickerCardOptions {
-  workspaceName: string
-  pendingMessageId: string
-  messagePreview?: string
-  terminals: readonly PickerTerminalOption[]
-}
-
-export interface SessionCardItem {
-  sessionId: string
-  agent: string
-  title: string
-  workspaceId: string | null
-  branch?: string | null
-  updatedAt?: number
-  running?: boolean
-}
-
-export interface AutomationCardItem {
-  id: string
-  name: string
-  agent: string
-  schedule: string | null
-  enabled: boolean
+  bot_answer: 'bot_choice',
+  bind: 'bind_bot',
+  selfcheck: 'self_check'
 }
 
 export interface BotDecisionCardOptions {
@@ -89,6 +29,11 @@ export interface BotDecisionCardOptions {
   question: string
   options: readonly string[]
   dynamicSecrets?: readonly string[]
+}
+
+export interface SelfCheckCardOptions {
+  probeId: string
+  latencyMs?: number
 }
 
 function nowSec(): number {
@@ -112,17 +57,11 @@ function cleanCardText(
  */
 export function encodeCardAction(payload: InteractiveCardActionPayload): string {
   const clean: Record<string, unknown> = { a: payload.a }
-  if (payload.t !== undefined) clean.t = payload.t
-  if (payload.txt !== undefined) clean.txt = payload.txt
-  if (payload.mid !== undefined) clean.mid = payload.mid
-  if (payload.ws !== undefined) clean.ws = payload.ws
-  if (payload.ag !== undefined) clean.ag = payload.ag
-  if (payload.sid !== undefined) clean.sid = payload.sid
-  if (payload.aid !== undefined) clean.aid = payload.aid
-  if (payload.en !== undefined) clean.en = payload.en
   if (payload.rid !== undefined) clean.rid = payload.rid
   if (payload.opt !== undefined) clean.opt = payload.opt
   if (payload.ck !== undefined) clean.ck = payload.ck
+  if (payload.bot !== undefined) clean.bot = payload.bot
+  if (payload.txt !== undefined) clean.txt = payload.txt
   return JSON.stringify(clean)
 }
 
@@ -161,17 +100,11 @@ export function decodeCardAction(raw: unknown): InteractiveCardActionPayload | n
   const decoded: InteractiveCardActionPayload = {
     a: canonicalAction
   }
-  if (typeof rec.t === 'string') decoded.t = rec.t
-  if (typeof rec.txt === 'string') decoded.txt = rec.txt
-  if (typeof rec.mid === 'string') decoded.mid = rec.mid
-  if (typeof rec.ws === 'string') decoded.ws = rec.ws
-  if (typeof rec.ag === 'string') decoded.ag = rec.ag
-  if (typeof rec.sid === 'string') decoded.sid = rec.sid
-  if (typeof rec.aid === 'string') decoded.aid = rec.aid
-  if (typeof rec.en === 'boolean') decoded.en = rec.en
   if (typeof rec.rid === 'string') decoded.rid = rec.rid
   if (typeof rec.opt === 'string') decoded.opt = rec.opt
   if (typeof rec.ck === 'string') decoded.ck = rec.ck
+  if (typeof rec.bot === 'string') decoded.bot = rec.bot
+  if (typeof rec.txt === 'string') decoded.txt = rec.txt
 
   return decoded
 }
@@ -202,202 +135,40 @@ export function extractCallbackAction(callback: TuituiInteractiveCallbackMessage
 }
 
 /**
- * Interactive approval / custom-reply card sent when an agent enters `blocked` or `waiting`.
+ * Interactive picker card for listing and one-click binding configured Orca Bot routes.
  */
-export function buildBlockedAgentCard(
-  opts: BlockedAgentCardOptions
+export function buildBotListCard(
+  routes: readonly OrcaBotRouteMeta[],
+  currentBotName?: string,
+  defaultBotName?: string
 ): TuituiOutboundInteractiveMessage {
-  const stateLabel = opts.state === 'waiting' ? '等待输入' : '等待确认'
-  const title = opts.agent ? `${opts.workspaceName} · ${opts.agent}` : opts.workspaceName
-  const cleanedTail = cleanCardText(opts.tailOutput, 1200, 'tail', opts.dynamicSecrets)
-
-  return {
-    summary: `[Orca] ${title} ${stateLabel}`,
-    head: {
-      text: `⚠️ Agent ${stateLabel}`,
-      bgcolor: '#D97706',
-      tcolor: '#FFFFFF'
-    },
-    body: {
-      title,
-      content: cleanedTail || 'Agent 正在等待您的确认或回复，请点击下方按钮或输入自定义回复。'
-    },
-    fields: [
-      {
-        name: '自定义回复',
-        input: {
-          id: 'custom_reply',
-          type: 'text',
-          name: 'custom_reply',
-          hint: '输入要发送给 Agent 的内容...'
-        }
-      }
-    ],
-    action: [
-      {
-        text: '同意 (y)',
-        name: 'approve_y',
-        value: encodeCardAction({ a: 'reply', t: opts.terminalId, txt: 'y' }),
-        color: '#FFFFFF',
-        bgcolor: '#10B981'
-      },
-      {
-        text: '拒绝 (n)',
-        name: 'reject_n',
-        value: encodeCardAction({ a: 'reply', t: opts.terminalId, txt: 'n' }),
-        color: '#FFFFFF',
-        bgcolor: '#EF4444'
-      },
-      {
-        text: '发送输入框回复',
-        name: 'send_custom_reply',
-        value: encodeCardAction({ a: 'reply_input', t: opts.terminalId }),
-        color: '#FFFFFF',
-        bgcolor: '#2563EB'
-      },
-      {
-        text: '查看最近输出',
-        name: 'read_recent_output',
-        value: encodeCardAction({ a: 'read', t: opts.terminalId }),
-        color: '#334155',
-        bgcolor: '#F1F5F9',
-        bordercolor: '#CBD5E1'
-      }
-    ],
-    footer: [
-      {
-        text: `Terminal: ${opts.terminalId}`,
-        ts: nowSec()
-      }
-    ]
-  }
-}
-
-/**
- * Completion card sent when an agent finishes a run.
- */
-export function buildAgentDoneCard(opts: AgentDoneCardOptions): TuituiOutboundInteractiveMessage {
-  const { badge, bgcolor } = resolveOutcomeStyle(opts.outcome)
-
-  const titleParts = [opts.workspaceName]
-  if (opts.agent) titleParts.push(opts.agent)
-  const duration = formatDuration(opts.durationMs)
-  if (duration) titleParts.push(`耗时 ${duration}`)
-  const title = titleParts.join(' · ')
-
-  const cleanedSummary = cleanCardText(opts.summary, 1500, 'tail', opts.dynamicSecrets)
-  const contentParts: string[] = []
-  if (cleanedSummary) {
-    contentParts.push(cleanedSummary)
-  } else {
-    contentParts.push('任务已结束，可点击下方按钮查看最近终端输出。')
-  }
-  if (opts.attachedLogFilename) {
-    contentParts.push(`\n📎 完整输出已作为附件发送: ${opts.attachedLogFilename}`)
-  }
-
-  return {
-    summary: `[Orca] ${title} ${badge}`,
-    head: {
-      text: badge,
-      bgcolor,
-      tcolor: '#FFFFFF'
-    },
-    body: {
-      title,
-      content: contentParts.join('\n')
-    },
-    action: [
-      {
-        text: '查看最近输出',
-        name: 'read_recent_output',
-        value: encodeCardAction({ a: 'read', t: opts.terminalId }),
-        color: '#334155',
-        bgcolor: '#F1F5F9',
-        bordercolor: '#CBD5E1'
-      }
-    ],
-    footer: [
-      {
-        text: `Terminal: ${opts.terminalId}`,
-        ts: nowSec()
-      }
-    ]
-  }
-}
-
-/**
- * Interactive picker card when multiple terminals are waiting/blocked and a message needs routing.
- */
-export function buildMultiTerminalPickerCard(
-  opts: MultiTerminalPickerCardOptions
-): TuituiOutboundInteractiveMessage {
-  const preview = opts.messagePreview
-    ? truncateText(opts.messagePreview.trim(), 160, 'head').text
-    : ''
-
-  const actions: TuituiInteractiveAction[] = opts.terminals.slice(0, 8).map((term, idx) => {
-    const parts = [term.agent || term.title || `Terminal ${idx + 1}`]
-    if (term.state) parts.push(`[${term.state}]`)
-    parts.push(`(${term.terminalId.slice(0, 8)})`)
-    return {
-      text: truncateText(parts.join(' '), 48, 'head').text,
-      name: `select_term_${idx}`,
-      value: encodeCardAction({
-        a: 'select_term',
-        t: term.terminalId,
-        mid: opts.pendingMessageId
-      }),
-      color: '#FFFFFF',
-      bgcolor: '#2563EB'
+  const visible = routes.slice(0, 10)
+  const lines = visible.map((r) => {
+    const marks: string[] = []
+    if (currentBotName && r.name.toLowerCase() === currentBotName.toLowerCase()) {
+      marks.push('✅ 当前绑定')
     }
+    if (defaultBotName && r.name.toLowerCase() === defaultBotName.toLowerCase()) {
+      marks.push('★ 默认')
+    }
+    if (!r.enabled) {
+      marks.push('已禁用')
+    }
+    const badge = marks.length > 0 ? ` [${marks.join(' · ')}]` : ''
+    const desc = r.description ? ` — ${r.description}` : ''
+    return `- **${r.name}**${badge}${desc}`
   })
 
-  return {
-    summary: `[Orca] ${opts.workspaceName} 请选择目标终端`,
-    head: {
-      text: '🔀 请选择要发送到的终端',
-      bgcolor: '#2563EB',
-      tcolor: '#FFFFFF'
-    },
-    body: {
-      title: opts.workspaceName,
-      content: preview
-        ? `当前有多个等待中的终端，请选择将以下消息发送到哪一个：\n> ${preview}`
-        : '当前工作区有多个等待中的终端，请选择目标终端：'
-    },
-    action: actions,
-    footer: [
-      {
-        text: `候选终端: ${opts.terminals.length}`,
-        ts: nowSec()
-      }
-    ]
-  }
-}
-
-/**
- * Workspace selector card with one-click bind buttons.
- */
-export function buildWorkspaceListCard(
-  workspaces: readonly WorkspaceSummary[],
-  currentBindingWorkspaceId?: string
-): TuituiOutboundInteractiveMessage {
-  const visible = workspaces.slice(0, 10)
-  const lines = visible.map((ws) => {
-    const currentMark = ws.id === currentBindingWorkspaceId ? '✅ [当前绑定] ' : ''
-    const branchPart = ws.branch ? ` (${ws.branch})` : ''
-    const statusPart = ws.statusState ? ` · ${ws.statusState}` : ''
-    return `- ${currentMark}${ws.name}${branchPart}${statusPart}`
-  })
-
-  const actions: TuituiInteractiveAction[] = visible.map((ws, idx) => {
-    const isCurrent = ws.id === currentBindingWorkspaceId
-    const label = isCurrent ? `✓ ${ws.name}` : `绑定 ${ws.name}`
+  const enabledVisible = visible.filter((r) => r.enabled)
+  const actions: TuituiInteractiveAction[] = enabledVisible.map((r, idx) => {
+    const isCurrent = Boolean(
+      currentBotName && r.name.toLowerCase() === currentBotName.toLowerCase()
+    )
+    const label = isCurrent ? `✓ ${r.name}` : `绑定 ${r.name}`
     return {
       text: truncateText(label, 40, 'head').text,
-      name: `bind_ws_${idx}`,
-      value: encodeCardAction({ a: 'bind_ws', ws: ws.id }),
+      name: `bind_bot_${idx}`,
+      value: encodeCardAction({ a: 'bind_bot', bot: r.name }),
       color: isCurrent ? '#FFFFFF' : '#1E293B',
       bgcolor: isCurrent ? '#10B981' : '#F1F5F9',
       bordercolor: isCurrent ? '#10B981' : '#CBD5E1'
@@ -405,114 +176,23 @@ export function buildWorkspaceListCard(
   })
 
   return {
-    summary: `[Orca] 工作区列表 (${workspaces.length})`,
+    summary: `[Orca] Bot 路由列表 (${routes.length})`,
     head: {
-      text: '📁 Orca 工作区列表',
+      text: '🤖 Orca Bot 路由列表',
       bgcolor: '#1E40AF',
       tcolor: '#FFFFFF'
     },
     body: {
-      title: `共 ${workspaces.length} 个工作区${workspaces.length > visible.length ? `（显示前 ${visible.length} 个）` : ''}`,
-      content: lines.length > 0 ? lines.join('\n') : '当前没有可用的 Orca 工作区。'
+      title: `共 ${routes.length} 条 Bot 路由`,
+      content:
+        lines.length > 0
+          ? lines.join('\n')
+          : '尚未配置任何 Orca Bot 路由，请在 Orca 右侧 Tuitui Bot 面板中添加。'
     },
     ...(actions.length > 0 ? { action: actions } : {}),
     footer: [
       {
-        text: '点击按钮可将当前会话绑定到对应工作区（需要 Admin 权限）',
-        ts: nowSec()
-      }
-    ]
-  }
-}
-
-/**
- * Recent agent sessions card with one-click resume buttons.
- */
-export function buildSessionListCard(
-  sessions: readonly SessionCardItem[]
-): TuituiOutboundInteractiveMessage {
-  const visible = sessions.slice(0, 8)
-  const lines = visible.map((s, idx) => {
-    const runBadge = s.running ? ' [运行中]' : ''
-    const branchPart = s.branch ? ` (${s.branch})` : ''
-    const title = truncateText(s.title || s.sessionId, 60, 'head').text
-    return `${idx + 1}. [${s.agent}]${runBadge} ${title}${branchPart}`
-  })
-
-  const actions: TuituiInteractiveAction[] = visible.map((s, idx) => ({
-    text: truncateText(`恢复 #${idx + 1} (${s.agent})`, 36, 'head').text,
-    name: `resume_session_${idx}`,
-    value: encodeCardAction({
-      a: 'resume_session',
-      sid: s.sessionId,
-      ag: s.agent,
-      ...(s.workspaceId ? { ws: s.workspaceId } : {})
-    }),
-    color: '#FFFFFF',
-    bgcolor: '#2563EB'
-  }))
-
-  return {
-    summary: `[Orca] 最近会话 (${sessions.length})`,
-    head: {
-      text: '🕒 最近 Agent 会话',
-      bgcolor: '#0F766E',
-      tcolor: '#FFFFFF'
-    },
-    body: {
-      title: `共 ${sessions.length} 条记录${sessions.length > visible.length ? `（显示前 ${visible.length} 条）` : ''}`,
-      content: lines.length > 0 ? lines.join('\n') : '暂无可恢复的历史会话。'
-    },
-    ...(actions.length > 0 ? { action: actions } : {}),
-    footer: [
-      {
-        text: '点击下方按钮恢复对应会话',
-        ts: nowSec()
-      }
-    ]
-  }
-}
-
-/**
- * Scheduled automations card with enable/disable toggle buttons.
- */
-export function buildAutomationListCard(
-  automations: readonly AutomationCardItem[]
-): TuituiOutboundInteractiveMessage {
-  const visible = automations.slice(0, 10)
-  const lines = visible.map((auto) => {
-    const badge = auto.enabled ? '🟢 已启用' : '⚪ 已暂停'
-    const sched = auto.schedule ? ` · ${auto.schedule}` : ''
-    return `- ${badge} **${auto.name}** (${auto.agent}${sched})`
-  })
-
-  const actions: TuituiInteractiveAction[] = visible.map((auto, idx) => ({
-    text: truncateText(`${auto.enabled ? '暂停' : '启用'} ${auto.name}`, 40, 'head').text,
-    name: `toggle_auto_${idx}`,
-    value: encodeCardAction({
-      a: 'toggle_auto',
-      aid: auto.id,
-      en: !auto.enabled
-    }),
-    color: '#FFFFFF',
-    bgcolor: auto.enabled ? '#D97706' : '#10B981'
-  }))
-
-  return {
-    summary: `[Orca] 定时任务 (${automations.length})`,
-    head: {
-      text: '⏱ Orca 定时任务 (Automations)',
-      bgcolor: '#4338CA',
-      tcolor: '#FFFFFF'
-    },
-    body: {
-      title: `共 ${automations.length} 个定时任务`,
-      content: lines.length > 0 ? lines.join('\n') : '当前没有配置任何定时任务。'
-    },
-    ...(actions.length > 0 ? { action: actions } : {}),
-    footer: [
-      {
-        text: '仅 Admin 可启停定时任务',
+        text: '点击按钮可将当前会话绑定到对应 Bot（仅 Admin 可操作）',
         ts: nowSec()
       }
     ]
@@ -556,6 +236,64 @@ export function buildBotDecisionCard(
     footer: [
       {
         text: `Ask ID: ${opts.askId}`,
+        ts: nowSec()
+      }
+    ]
+  }
+}
+
+/**
+ * Private DM self-check card sent from the panel to verify Tuitui card delivery and callback
+ * round-trip without waking any Orca Bot.
+ */
+export function buildSelfCheckCard(
+  opts: SelfCheckCardOptions
+): TuituiOutboundInteractiveMessage {
+  if (opts.latencyMs !== undefined) {
+    const secLabel = `${(Math.max(0, opts.latencyMs) / 1000).toFixed(1)}s`
+    return {
+      summary: `[Orca] 私聊自检通过 (${secLabel})`,
+      head: {
+        text: '✅ Tuitui 私聊自检通过',
+        bgcolor: '#10B981',
+        tcolor: '#FFFFFF'
+      },
+      body: {
+        title: `卡片发送与回调往返打通（耗时 ${secLabel}）`,
+        content: '推推长连接、私聊消息投递与交互卡片回传均正常工作，未唤醒任何 Orca Bot。'
+      },
+      footer: [
+        {
+          text: `Probe: ${opts.probeId}`,
+          ts: nowSec()
+        }
+      ]
+    }
+  }
+
+  return {
+    summary: '[Orca] Tuitui 私聊自检卡',
+    head: {
+      text: '🧪 Tuitui Bot 私聊自检',
+      bgcolor: '#2563EB',
+      tcolor: '#FFFFFF'
+    },
+    body: {
+      title: '请点击下方按钮验证卡片回调链路',
+      content: '此卡片仅用于验证推推私聊投递与交互卡片回传往返，不会唤醒任何 Orca Bot。'
+    },
+    action: [
+      {
+        text: '我收到了',
+        name: 'self_check_ack',
+        value: encodeCardAction({ a: 'self_check', rid: opts.probeId }),
+        color: '#FFFFFF',
+        bgcolor: '#2563EB'
+      }
+    ],
+    footer: [
+      {
+        text: `Probe: ${opts.probeId}`,
         ts: nowSec()
       }
     ]

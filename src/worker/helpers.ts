@@ -9,6 +9,29 @@ function escapeRegExp(literal: string): string {
 }
 
 /**
+ * Canonical target identifier for a Teams channel entry in settings (`teamId:channelId` when teamId is known).
+ */
+export function canonicalChannelTargetKey(channelId: string, teamId?: string): string {
+  const cleanChannel = channelId.trim()
+  const cleanTeam = teamId?.trim() ?? ''
+  return cleanTeam ? `${cleanTeam}:${cleanChannel}` : cleanChannel
+}
+
+/**
+ * Matches a configured Teams channel allowlist/policy entry (`channelId` or `teamId:channelId`)
+ * against an inbound or target `(channelId, teamId)` pair.
+ */
+export function matchesChannelTarget(entry: string, channelId: string, teamId?: string): boolean {
+  const cleanEntry = entry.trim()
+  const cleanChannel = channelId.trim()
+  const cleanTeam = teamId?.trim() ?? ''
+  if (!cleanEntry || !cleanChannel) return false
+  if (cleanEntry === cleanChannel) return true
+  if (cleanTeam && cleanEntry === `${cleanTeam}:${cleanChannel}`) return true
+  return false
+}
+
+/**
  * Strips a leading `@botName` mention from inbound group/channel text.
  */
 export function stripLeadingBotMention(
@@ -82,42 +105,6 @@ export function conversationToImTarget(
   if (kind === 'direct') return { accounts: [id] }
   if (kind === 'group') return { groupId: id }
   return null
-}
-
-/**
- * Formats a millisecond duration into a compact human-readable label (e.g. `45s`, `2m 10s`, `1h 5m`).
- */
-export function formatDuration(ms?: number): string {
-  if (!ms || ms < 0) return ''
-  const totalSeconds = Math.round(ms / 1000)
-  if (totalSeconds < 60) return `${totalSeconds}s`
-  const minutes = Math.floor(totalSeconds / 60)
-  const seconds = totalSeconds % 60
-  if (minutes < 60) return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`
-  const hours = Math.floor(minutes / 60)
-  const remMin = minutes % 60
-  return remMin > 0 ? `${hours}h ${remMin}m` : `${hours}h`
-}
-
-/**
- * Maps an Orca agent outcome string to its consistent display badge and card color.
- */
-export function resolveOutcomeStyle(outcome?: string): { badge: string; bgcolor: string } {
-  const normalized = (outcome ?? 'success').toLowerCase()
-  if (normalized === 'failure' || normalized === 'failed' || normalized === 'error') {
-    return { badge: '❌ Agent 执行失败', bgcolor: '#EF4444' }
-  }
-  if (
-    normalized === 'cancellation' ||
-    normalized === 'interruption' ||
-    normalized === 'cancelled'
-  ) {
-    return { badge: '⏹ Agent 已中止', bgcolor: '#64748B' }
-  }
-  if (normalized !== 'success' && normalized !== 'done') {
-    return { badge: `ℹ️ Agent 已结束 (${outcome})`, bgcolor: '#2563EB' }
-  }
-  return { badge: '✅ Agent 已完成', bgcolor: '#10B981' }
 }
 
 export interface SafeLocalFileResult {

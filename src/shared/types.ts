@@ -1,36 +1,25 @@
 export type AccessMode = 'allowlist' | 'open'
 
-export type DefaultAgentKind =
-  | 'claude'
-  | 'codex'
-  | 'gemini'
-  | 'antigravity'
-  | 'opencode'
-  | 'cursor'
-  | 'kimi'
-  | 'qwen-code'
-
-export type DefaultTargetType = 'none' | 'account' | 'group'
+export type GroupReplyMode = 'in-place' | 'owner-dm'
 
 export interface PluginSettings {
   appId: string
   apiBaseUrl: string
   wsBaseUrl: string
   autoConnect: boolean
+  defaultBotName: string
   accessMode: AccessMode
   adminAccounts: string
   allowedAccounts: string
   allowedGroups: string
   allowedTeamsChannels: string
-  defaultAgent: DefaultAgentKind
-  defaultTargetType: DefaultTargetType
-  defaultTargetId: string
-  notifyOnBlocked: boolean
-  notifyOnDone: boolean
-  notifyOnWorkspace: boolean
-  enableAgentReport: boolean
+  groupReplyMode: GroupReplyMode
+  groupMemberChatIds: string
+  groupMemberAllowlist: string
+  allowOwnerInUnlistedGroups: boolean
   recentGroupContextLimit: number
   botRequestTimeoutSec: number
+  enableAgentReport: boolean
   enableMcpServer: boolean
   mcpPort: number
   mcpAllowAnyTarget: boolean
@@ -41,20 +30,19 @@ export const DEFAULT_PLUGIN_SETTINGS: PluginSettings = {
   apiBaseUrl: 'https://app.tuitui.cn/robot',
   wsBaseUrl: 'wss://app.tuitui.cn/robot',
   autoConnect: true,
+  defaultBotName: '',
   accessMode: 'allowlist',
   adminAccounts: '',
   allowedAccounts: '',
   allowedGroups: '',
   allowedTeamsChannels: '',
-  defaultAgent: 'claude',
-  defaultTargetType: 'none',
-  defaultTargetId: '',
-  notifyOnBlocked: true,
-  notifyOnDone: true,
-  notifyOnWorkspace: false,
-  enableAgentReport: true,
+  groupReplyMode: 'in-place',
+  groupMemberChatIds: '',
+  groupMemberAllowlist: '',
+  allowOwnerInUnlistedGroups: false,
   recentGroupContextLimit: 10,
   botRequestTimeoutSec: 600,
+  enableAgentReport: true,
   enableMcpServer: true,
   mcpPort: 19471,
   mcpAllowAnyTarget: false
@@ -80,10 +68,6 @@ export interface BotProfile {
 
 export type ConversationKind = 'direct' | 'group' | 'channel'
 
-export type RouteMode = 'workspace' | 'orca-bot'
-
-export type NotifyState = 'blocked' | 'waiting' | 'done'
-
 export interface ConversationBinding {
   /** Unique binding ID: `${kind}:${targetId}` (or `channel:${teamId}:${channelId}` for Teams channels). */
   id: string
@@ -94,21 +78,9 @@ export interface ConversationBinding {
   teamId?: string
   /** Human-readable display label. */
   label: string
-  /** Routing mode: direct Orca Workspace control or Orca Bot webhook bridge. */
-  mode: RouteMode
-  /** Bound Orca workspace ID when mode === 'workspace'. */
-  workspaceId?: string
-  /** Cached Orca workspace display name when mode === 'workspace'. */
-  workspaceName?: string
-  /** Per-binding default CLI agent override (falls back to PluginSettings.defaultAgent). */
-  defaultAgent?: string
-  /** Last active terminal ID associated with this conversation. */
-  activeTerminalId?: string | null
-  /** Agent states that trigger push notifications to this conversation. */
-  notifyStates: NotifyState[]
-  /** Configured Orca Bot route name when mode === 'orca-bot'. */
-  botName?: string
-  /** Whether Teams channel posts automatically create/route agent threads. */
+  /** Configured Orca Bot route name that handles this conversation. */
+  botName: string
+  /** Whether Teams channel posts automatically trigger the bound Orca Bot. */
   autoReplyTeamsPost?: boolean
   /** Last updated epoch milliseconds. */
   updatedAt: number
@@ -123,6 +95,68 @@ export interface OrcaBotRouteMeta {
   description?: string
   enabled: boolean
   webhookPreview: string
+  updatedAt: number
+  /** Snapshot-computed: whether this route is currently the defaultBotName. */
+  isDefault?: boolean
+  /** Snapshot-computed: whether a non-empty webhook URL exists in secrets. */
+  webhookConfigured?: boolean
+  /** Snapshot-computed: whether the configured webhook URL failed HTTP(S) URL validation. */
+  webhookInvalid?: boolean
+  /** Snapshot-computed: ISO timestamp of the latest verified round-trip delivery for this app + route URL. */
+  verifiedAt?: string
+}
+
+export interface RouteVerification {
+  key: string
+  verifiedAt: string
+  botName?: string
+}
+
+export interface SelfCheckSnapshot {
+  state: 'sent' | 'confirmed' | 'failed'
+  targetAccount: string
+  sentAt: number
+  confirmedAt?: number
+  latencyMs?: number
+  error?: string
+}
+
+export interface DiscoveredTarget {
+  /** Canonical ID: `group:<groupId>` or `channel:<teamId>:<channelId>`. */
+  id: string
+  kind: 'group' | 'channel'
+  targetId: string
+  teamId?: string
+  name?: string
+  firstSeenAt: number
+  lastSeenAt: number
+  mentions: number
+  adminMentioned?: boolean
+}
+
+export interface AllowedTargetSummary {
+  /** Canonical target identifier used in groupMemberChatIds / groupMemberAllowlist (groupId or teamId:channelId / channelId). */
+  id: string
+  kind: 'group' | 'channel'
+  targetId: string
+  teamId?: string
+  name?: string
+  allowAllMembers: boolean
+  allowedMemberCount: number
+  allowedMembers: string[]
+}
+
+export interface ReplyHandleBinding {
+  conversationKey: string
+  visibility: 'owner-dm'
+  sourceKind: 'group' | 'channel'
+  sourceTargetId: string
+  sourceTeamId?: string
+  sourceParentPostId?: string
+  sourceChatName?: string
+  ownerAccount: string
+  pairingRevision: string
+  targetBot: string
   updatedAt: number
 }
 
@@ -140,7 +174,6 @@ export type AuditLogCategory =
   | 'command'
   | 'card'
   | 'teams'
-  | 'agent'
   | 'bot-bridge'
   | 'mcp'
   | 'system'
@@ -153,8 +186,6 @@ export interface AuditLogEntry {
   message: string
   actor?: string
   conversationId?: string
-  workspaceId?: string
-  terminalId?: string
   detail?: string
 }
 
@@ -171,20 +202,6 @@ export interface ApiErrorEntry {
   statusCode?: number
   code?: string
   message: string
-}
-
-export interface WorkspaceSummary {
-  id: string
-  name: string
-  kind: 'worktree' | 'folder'
-  project?: string | null
-  projectId?: string | null
-  branch: string | null
-  hostId: string | null
-  statusState?: 'working' | 'permission' | 'done' | 'active' | 'inactive'
-  terminalCount?: number
-  unread?: boolean
-  lastActivityAt?: number | null
 }
 
 export interface McpServerStatus {
@@ -224,37 +241,36 @@ export interface DiagnosticsBundle {
   wsBaseUrl: string
   botProfile: BotProfile | null
   accessMode: AccessMode
+  groupReplyMode: GroupReplyMode
+  allowOwnerInUnlistedGroups: boolean
   adminCount: number
   allowedAccountCount: number
   allowedGroupCount: number
   allowedTeamsChannelCount: number
+  groupMemberChatCount: number
+  groupMemberAllowlistGroupCount: number
+  discoveredTargetCount: number
+  verifiedRouteCount: number
+  persistedConversationCount: number
+  replyHandleCount: number
   bindingCount: number
   bindingsSummary: {
     id: string
     kind: ConversationKind
-    mode: RouteMode
-    workspaceId?: string
-    botName?: string
-    notifyStates: NotifyState[]
+    botName: string
   }[]
   botRouteCount: number
   botRoutesSummary: {
     name: string
     enabled: boolean
     webhookPreview: string
+    verified?: boolean
   }[]
   mcpServer: McpServerStatus
   shortcutSync: ShortcutSyncStatus
   wsTransitions: WsTransitionEntry[]
   recentApiErrors: ApiErrorEntry[]
   recentAuditLogs: AuditLogEntry[]
-}
-
-export interface FocusedWorkspaceSnapshot {
-  workspaceId?: string
-  displayName: string
-  branch: string
-  terminalCount: number
 }
 
 export interface PluginStateSnapshot {
@@ -268,88 +284,42 @@ export interface PluginStateSnapshot {
   pairing: PairingState
   bindings: ConversationBinding[]
   botRoutes: OrcaBotRouteMeta[]
+  pendingBridgeCount: number
+  selfCheck?: SelfCheckSnapshot
+  mcpLastSeenAt?: number
+  discoveredTargets: DiscoveredTarget[]
+  allowedTargets: AllowedTargetSummary[]
+  groupMemberChatIdsResolved: string[]
+  groupMemberAllowlistResolved: Record<string, string[]>
   mcpServer: McpServerStatus
   shortcutSync: ShortcutSyncStatus
   checklist: SetupChecklistItem[]
   auditLogs: AuditLogEntry[]
-  focusedWorkspace: FocusedWorkspaceSnapshot | null
 }
 
-export type AccessRole = 'admin' | 'operator' | 'denied'
+export type AccessRole = 'admin' | 'operator' | 'group_member' | 'denied'
 
 export interface AccessDecision {
   allowed: boolean
   role: AccessRole
   reason?: string
   rateLimited?: boolean
+  unlistedGroup?: boolean
 }
 
-export interface ActiveRunContext {
-  runId: string
-  sessionKey: string
-  terminalId: string
-  workspaceId: string
-  bindingId: string
-  conversationKind: ConversationKind
-  targetId: string
-  teamId?: string
-  /** Root post ID when triggered by a reply inside a Teams channel thread. */
-  parentPostId?: string
-  sourceMessageId: string
-  replyPostId?: string
-  agent?: string
-  senderAccount?: string
-  startedAt: number
-  lastReportedAt?: number
-  stepCount: number
-}
-
-export interface TeamsThreadBinding {
-  postId: string
-  teamId: string
-  channelId: string
-  bindingId: string
-  workspaceId: string
-  terminalId: string
-  replyPostId?: string
-  agent?: string
-  createdAt: number
-  updatedAt: number
-}
-
-export type InteractiveCardActionType =
-  | 'reply'
-  | 'reply_input'
-  | 'read'
-  | 'select_term'
-  | 'bind_ws'
-  | 'resume_session'
-  | 'toggle_auto'
-  | 'bot_choice'
+export type InteractiveCardActionType = 'bot_choice' | 'bind_bot' | 'self_check'
 
 export interface InteractiveCardActionPayload {
   /** Action discriminator. */
   a: InteractiveCardActionType
-  /** Target terminal ID. */
-  t?: string
-  /** Preset text to send (e.g. 'y' or 'n'). */
-  txt?: string
-  /** Pending message ID for multi-terminal selection. */
-  mid?: string
-  /** Target workspace ID. */
-  ws?: string
-  /** Agent name. */
-  ag?: string
-  /** Session ID to resume. */
-  sid?: string
-  /** Automation ID. */
-  aid?: string
-  /** Desired enabled flag for automation toggle. */
-  en?: boolean
-  /** Bridge request or question ID. */
+  /** Bridge request, question, or self-check probe ID. */
   rid?: string
   /** Selected option value for bot_choice. */
   opt?: string
   /** Opaque conversation key for bot_choice. */
   ck?: string
+  /** Target Orca Bot route name for bind_bot. */
+  bot?: string
+  /** Optional fallback text. */
+  txt?: string
 }
