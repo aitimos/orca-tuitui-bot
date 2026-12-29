@@ -7,12 +7,16 @@ import {
   buildMcpToolCommand,
   getRouteVerificationDisplay
 } from '../src/shared/setup-guide.js'
+import { BridgeForbiddenError } from '../src/worker/bot-bridge.js'
 import * as workerMod from '../src/worker/index.js'
 import { setWorkerTestOverrides } from '../src/worker/index.js'
 
 function createMockTuituiClient() {
   const sentTexts: unknown[] = []
   const sentCards: unknown[] = []
+  const modifiedCards: unknown[] = []
+  const emojiCalls: unknown[] = []
+  const agentReports: Array<{ event: string; ctx: unknown }> = []
   let onConnectedCb: (() => void) | undefined
 
   const client = {
@@ -25,9 +29,15 @@ function createMockTuituiClient() {
         sentCards.push(p)
         return { errcode: 0, msgid: `c_${sentCards.length}` }
       },
-      modifyInteractive: async () => ({ errcode: 0 }),
+      modifyInteractive: async (p: unknown) => {
+        modifiedCards.push(p)
+        return { errcode: 0 }
+      },
       sendFile: async () => ({ errcode: 0 }),
-      emojiReaction: async () => ({ errcode: 0 }),
+      emojiReaction: async (p: unknown) => {
+        emojiCalls.push(p)
+        return { errcode: 0 }
+      },
       getHistory: async (_to: unknown, opts?: { cursor?: string }) =>
         opts?.cursor === 'p2'
           ? {
@@ -88,6 +98,28 @@ function createMockTuituiClient() {
         onConnectedCb = handlers.onConnected
         return { unsubscribe: () => {} }
       }
+    },
+    agent: {
+      buildContext: (opts: { target: unknown; messageId: string }) =>
+        Object.freeze({
+          sessionKey: `agent:test:${opts.messageId}`,
+          messageId: opts.messageId,
+          runId: `run_${opts.messageId}`
+        }),
+      report: {
+        message_received: (ctx: unknown) => {
+          agentReports.push({ event: 'message_received', ctx })
+        },
+        llm_input: (ctx: unknown) => {
+          agentReports.push({ event: 'llm_input', ctx })
+        },
+        llm_output: (ctx: unknown) => {
+          agentReports.push({ event: 'llm_output', ctx })
+        },
+        agent_end: (ctx: unknown) => {
+          agentReports.push({ event: 'agent_end', ctx })
+        }
+      }
     }
   } as unknown as TuituiBotClient
 
@@ -95,6 +127,9 @@ function createMockTuituiClient() {
     client,
     sentTexts,
     sentCards,
+    modifiedCards,
+    emojiCalls,
+    agentReports,
     triggerConnected: () => onConnectedCb?.()
   }
 }
@@ -391,6 +426,252 @@ describe('Worker v0.2.0 mountWorker integration (4 minimal capabilities)', () =>
       assert.equal(diagStr.includes('wangwu'), false)
 
       // Zero host capability refusals under the 4-capability manifest!
+      assert.deepEqual(w.refusals, [])
+    } finally {
+      setWorkerTestOverrides(null)
+      await w.deactivate()
+    }
+  })
+
+  test('v0.2.7 cancellation: single/multi cancel, cross-conversation isolation, timed-out cancel, emoji + agent_end cleanup, callback rejection, and public + priv_ card cancellation', async () => {
+    const mock = createMockTuituiClient()
+
+    setWorkerTestOverrides({
+      clientFactory: () => mock.client,
+      fetchImpl: (async () => new Response(JSON.stringify({ ok: true }), { status: 200 })) as typeof fetch,
+      startMcpServer: false,
+      autoConnect: false,
+      webhookRetryDelaysMs: [0]
+    })
+
+    const w = await mountWorker(workerMod, {
+      host: mockHost({
+        settings: {
+          appId: 'app_cancel_test',
+          adminAccounts: 'alice_owner',
+          allowedAccounts: 'bob_op',
+          allowedGroups: 'grp_alpha\ngrp_beta',
+          defaultBotName: 'MyBot',
+          groupReplyMode: 'in-place',
+          enableAgentReport: true
+        },
+        secrets: {
+          app_secret: 'secret_cancel_999'
+        }
+      })
+    })
+
+    try {
+      await w.request('tuitui.connect')
+      mock.triggerConnected()
+      await Promise.resolve()
+
+      await w.request('tuitui.upsertBotRoute', {
+        name: 'MyBot',
+        webhookUrl: 'https://orca.local/hooks/mybot-cancel',
+        enabled: true,
+        setDefault: true
+      })
+
+      const rt = workerMod.getActiveWorkerRuntime()!
+
+      // 1. Dispatch 2 requests in grp_alpha and 1 in grp_beta
+      const r1 = await rt.botBridge.dispatchToBot({
+        botName: 'MyBot',
+        kind: 'group',
+        targetId: 'grp_alpha',
+        messageId: 'msg_a1',
+        senderAccount: 'alice_owner',
+        senderRole: 'admin',
+        text: 'task 1'
+      })
+      const r2 = await rt.botBridge.dispatchToBot({
+        botName: 'MyBot',
+        kind: 'group',
+        targetId: 'grp_alpha',
+        messageId: 'msg_a2',
+        senderAccount: 'alice_owner',
+        senderRole: 'admin',
+        text: 'task 2'
+      })
+      const rBeta = await rt.botBridge.dispatchToBot({
+        botName: 'MyBot',
+        kind: 'group',
+        targetId: 'grp_beta',
+        messageId: 'msg_b1',
+        senderAccount: 'alice_owner',
+        senderRole: 'admin',
+        text: 'beta task'
+      })
+      assert.equal(r1.ok, true)
+      assert.equal(r2.ok, true)
+      assert.equal(rBeta.ok, true)
+      assert.equal(rt.botBridge.getPendingCount(), 3)
+
+      // 2. Cross-conversation cancel by requestId is strictly rejected
+      const crossRes = await rt.botBridge.cancelConversationRequests({
+        kind: 'group',
+        targetId: 'grp_alpha',
+        actorAccount: 'alice_owner',
+        requestId: rBeta.requestId!
+      })
+      assert.equal(crossRes.wrongConversation, true)
+      assert.deepEqual(crossRes.cancelledIds, [])
+      assert.equal(rt.botBridge.getPendingCount(), 3)
+
+      // 3. Same-conversation cancel by specific requestId cancels only r1
+      const singleRes = await rt.botBridge.cancelConversationRequests({
+        kind: 'group',
+        targetId: 'grp_alpha',
+        actorAccount: 'alice_owner',
+        requestId: r1.requestId!
+      })
+      assert.deepEqual(singleRes.cancelledIds, [r1.requestId!])
+      assert.equal(rt.botBridge.getPendingCount(), 2)
+
+      // Re-cancelling same requestId reports alreadyFinished
+      const repeatRes = await rt.botBridge.cancelConversationRequests({
+        kind: 'group',
+        targetId: 'grp_alpha',
+        actorAccount: 'alice_owner',
+        requestId: r1.requestId!
+      })
+      assert.equal(repeatRes.alreadyFinished, true)
+
+      // Unknown requestId reports notFound
+      const unknownRes = await rt.botBridge.cancelConversationRequests({
+        kind: 'group',
+        targetId: 'grp_alpha',
+        actorAccount: 'alice_owner',
+        requestId: 'req_does_not_exist'
+      })
+      assert.equal(unknownRes.notFound, true)
+
+      // Cleared 👀 emoji and reported agent_end exactly once for r1
+      assert.ok(
+        mock.emojiCalls.some(
+          (c) =>
+            (c as { messageId: string; emoji: string; cancel: boolean }).messageId === 'msg_a1' &&
+            (c as { emoji: string }).emoji === '👀' &&
+            (c as { cancel: boolean }).cancel === true
+        )
+      )
+      assert.equal(mock.agentReports.filter((e) => e.event === 'agent_end').length, 1)
+
+      // Subsequent progress / complete / fail for cancelled r1 all throw BridgeForbiddenError with exact message
+      for (const op of [
+        () => rt.botBridge.handleProgress({ request_id: r1.requestId!, text: 'working' }),
+        () => rt.botBridge.handleComplete({ request_id: r1.requestId!, answer: 'done' }),
+        () => rt.botBridge.handleFail({ request_id: r1.requestId!, error: 'boom' })
+      ]) {
+        await assert.rejects(
+          op,
+          (err: unknown) =>
+            err instanceof BridgeForbiddenError &&
+            err.message === 'forbidden: request was cancelled by user'
+        )
+      }
+
+      // 4. Mark r2 timedOut (still awaiting late delivery) and cancel all in grp_alpha
+      const internalMap = (
+        rt.botBridge as unknown as { pendingRequests: Map<string, { timedOut: boolean }> }
+      ).pendingRequests
+      internalMap.get(r2.requestId!)!.timedOut = true
+
+      const allAlphaRes = await rt.botBridge.cancelConversationRequests({
+        kind: 'group',
+        targetId: 'grp_alpha',
+        actorAccount: 'alice_owner'
+      })
+      assert.deepEqual(allAlphaRes.cancelledIds, [r2.requestId!])
+      await assert.rejects(
+        () => rt.botBridge.handleComplete({ request_id: r2.requestId!, answer: 'late answer' }),
+        /forbidden: request was cancelled by user/
+      )
+      // grp_beta request remains untouched and completable
+      const betaDone = await rt.botBridge.handleComplete({
+        request_id: rBeta.requestId!,
+        answer: 'beta done'
+      })
+      assert.equal(betaDone.ok, true)
+
+      // 5. Public decision card cancellation + anti-double-click + durable conversation_key preserved
+      const askPub = await rt.botBridge.handleAsk({
+        conversation_key: r1.conversationKey!,
+        question: 'Deploy now?',
+        options: ['Yes', 'No']
+      })
+      const cancelledPub = await rt.botBridge.cancelPendingQuestionsForConversation({
+        kind: 'group',
+        targetId: 'grp_alpha',
+        reason: '已取消'
+      })
+      assert.deepEqual(cancelledPub, [askPub.question_id])
+      assert.equal(mock.modifiedCards.length, 1)
+
+      // Clicking cancelled card is rejected
+      const clickCancelled = await rt.botBridge.handleBotCardAction(
+        { a: 'bot_choice', rid: askPub.question_id, ck: r1.conversationKey!, opt: '0' },
+        { account: 'alice_owner', name: 'Alice', role: 'admin' }
+      )
+      assert.equal(clickCancelled.ok, false)
+      assert.ok(clickCancelled.error?.includes('已'))
+
+      // Persistent conversation_key still exists and accepts notify
+      assert.ok(rt.botBridge.getConversation(r1.conversationKey!))
+      await rt.botBridge.handleNotify({
+        conversation_key: r1.conversationKey!,
+        text: 'conversation still valid'
+      })
+
+      // 6. owner-dm priv_ decision card cancellation locks the DM card without leaking publicly
+      await w.request('tuitui.setGroupReplyMode', { mode: 'owner-dm' })
+      const dmGroup = await rt.botBridge.dispatchToBot({
+        botName: 'MyBot',
+        kind: 'group',
+        targetId: 'grp_alpha',
+        chatName: 'Alpha Group',
+        messageId: 'msg_priv_1',
+        senderAccount: 'alice_owner',
+        senderRole: 'admin',
+        text: 'private ask test'
+      })
+      assert.match(dmGroup.conversationKey!, /^priv_/)
+
+      const askPriv = await rt.botBridge.handleAsk({
+        conversation_key: dmGroup.conversationKey!,
+        question: 'Private confirm?',
+        options: ['Approve', 'Reject']
+      })
+      const emojiBefore = mock.emojiCalls.length
+      const agentEndBefore = mock.agentReports.filter((e) => e.event === 'agent_end').length
+
+      const cancelPrivReq = await rt.botBridge.cancelConversationRequests({
+        kind: 'group',
+        targetId: 'grp_alpha',
+        actorAccount: 'alice_owner'
+      })
+      assert.deepEqual(cancelPrivReq.cancelledIds, [dmGroup.requestId!])
+      // owner-dm cancel does NOT touch public emoji or public agent_end
+      assert.equal(mock.emojiCalls.length, emojiBefore)
+      assert.equal(mock.agentReports.filter((e) => e.event === 'agent_end').length, agentEndBefore)
+
+      const cancelPrivCards = await rt.botBridge.cancelPendingQuestionsForConversation({
+        kind: 'group',
+        targetId: 'grp_alpha'
+      })
+      assert.deepEqual(cancelPrivCards, [askPriv.question_id])
+      const lastLocked = mock.modifiedCards[mock.modifiedCards.length - 1] as {
+        to: { accounts?: string[] }
+      }
+      assert.deepEqual(lastLocked.to, { accounts: ['alice_owner'] })
+
+      const clickPrivCancelled = await rt.botBridge.handleBotCardAction(
+        { a: 'bot_choice', rid: askPriv.question_id, ck: dmGroup.conversationKey!, opt: '0' },
+        { account: 'alice_owner', name: 'Alice', role: 'admin' }
+      )
+      assert.equal(clickPrivCancelled.ok, false)
+
       assert.deepEqual(w.refusals, [])
     } finally {
       setWorkerTestOverrides(null)

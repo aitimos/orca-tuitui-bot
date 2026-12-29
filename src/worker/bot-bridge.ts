@@ -31,6 +31,7 @@ const MAX_STORED_CONVERSATIONS = 500
 const MAX_STORED_REPLY_HANDLES = 500
 const MAX_STORED_QUESTIONS = 300
 const MAX_FINISHED_REQUESTS = 300
+const CANCELLED_BY_USER_ERROR = 'forbidden: request was cancelled by user'
 
 const URL_PATTERN = /\bhttps?:\/\/[^\s"'<>)\]]+/gi
 
@@ -59,6 +60,8 @@ export interface PendingBotRequest {
   ownerDm?: OwnerDmDelivery
   unlistedGroup?: boolean
   revoked?: boolean
+  cancelled?: boolean
+  cancelledBy?: string
   createdAt: number
   timeoutMs: number
   timedOut: boolean
@@ -86,7 +89,30 @@ export interface PendingBotQuestion {
   messageId?: string
   createdAt: number
   answered: boolean
+  cancelled?: boolean
   submitting?: boolean
+}
+
+export interface CancelConversationRequestsOptions {
+  kind: ConversationKind
+  targetId: string
+  teamId?: string
+  actorAccount: string
+  requestId?: string
+}
+
+export interface CancelConversationRequestsResult {
+  cancelledIds: string[]
+  notFound?: boolean
+  wrongConversation?: boolean
+  alreadyFinished?: boolean
+}
+
+export interface CancelPendingQuestionsOptions {
+  kind: ConversationKind
+  targetId: string
+  teamId?: string
+  reason?: string
 }
 
 interface SelfCheckInternalState {
@@ -535,6 +561,149 @@ export class OrcaBotBridge {
   }
 
   /**
+   * Cancels in-flight (or timed-out awaiting late delivery) bridge requests belonging to
+   * a specific conversation. When `requestId` is provided, strictly verifies same-conversation
+   * ownership so callers can never cancel requests in another chat.
+   */
+  async cancelConversationRequests(
+    opts: CancelConversationRequestsOptions
+  ): Promise<CancelConversationRequestsResult> {
+    const cleanTarget = opts.targetId.trim()
+    const cleanTeam = opts.teamId?.trim()
+    const matchesConversation = (req: PendingBotRequest): boolean =>
+      req.kind === opts.kind &&
+      req.targetId === cleanTarget &&
+      (opts.kind !== 'channel' || !cleanTeam || req.teamId === cleanTeam)
+
+    const requestedId = opts.requestId?.trim()
+    let targets: PendingBotRequest[] = []
+
+    if (requestedId) {
+      const req = this.pendingRequests.get(requestedId)
+      if (!req) {
+        return { cancelledIds: [], notFound: true }
+      }
+      if (!matchesConversation(req)) {
+        return { cancelledIds: [], wrongConversation: true }
+      }
+      if (req.completed || req.revoked || req.settling) {
+        return { cancelledIds: [], alreadyFinished: true }
+      }
+      targets = [req]
+    } else {
+      for (const req of this.pendingRequests.values()) {
+        if (req.completed || req.revoked || req.settling) continue
+        if (matchesConversation(req)) {
+          targets.push(req)
+        }
+      }
+      if (targets.length === 0) {
+        return { cancelledIds: [] }
+      }
+    }
+
+    // Mark cancelled/revoked synchronously before awaiting so concurrent callbacks or
+    // timeout timers cannot race with user cancellation.
+    for (const req of targets) {
+      req.revoked = true
+      req.cancelled = true
+      req.cancelledBy = opts.actorAccount
+      this.clearRequestTimer(req)
+    }
+    this.pruneFinishedRequests()
+    this.emitPendingCount()
+
+    const settings = await this.configStore.getSettings().catch(() => null)
+    for (const req of targets) {
+      if (!req.ownerDm) {
+        await this.clearPendingEmoji(req).catch(() => {})
+        if (settings?.enableAgentReport) {
+          this.reportAgentEndOnce(req)
+        }
+      }
+    }
+
+    const cancelledIds = targets.map((r) => r.requestId)
+    await this.configStore
+      .appendAuditLog({
+        level: 'info',
+        category: 'bot-bridge',
+        actor: opts.actorAccount,
+        conversationId: `${opts.kind}:${cleanTarget}`,
+        message: `Cancelled ${cancelledIds.length} Orca Bot request(s): ${cancelledIds.join(', ')}`
+      })
+      .catch(() => {})
+
+    return { cancelledIds }
+  }
+
+  /**
+   * Cancels all unanswered decision cards (`tuitui_bridge_ask`) associated with a
+   * conversation across both public `conversations` and `owner-dm` `replyHandles` (`priv_*`),
+   * and best-effort locks the original interactive cards.
+   */
+  async cancelPendingQuestionsForConversation(
+    opts: CancelPendingQuestionsOptions
+  ): Promise<string[]> {
+    const cleanTarget = opts.targetId.trim()
+    const cleanTeam = opts.teamId?.trim()
+    const statusText = opts.reason?.trim() || '该决策卡片已取消或失效'
+    const matched: Array<{ question: PendingBotQuestion; imTarget: ToTarget | null }> = []
+
+    for (const q of this.pendingQuestions.values()) {
+      if (q.answered || q.cancelled) continue
+
+      let imTarget: ToTarget | null = null
+      let isMatch = false
+
+      if (q.conversationKey.startsWith(PRIVATE_REPLY_PREFIX)) {
+        const handle = this.replyHandles.get(q.conversationKey)
+        if (
+          handle &&
+          handle.sourceKind === opts.kind &&
+          handle.sourceTargetId === cleanTarget &&
+          (opts.kind !== 'channel' || !cleanTeam || handle.sourceTeamId === cleanTeam)
+        ) {
+          isMatch = true
+          imTarget = { accounts: [handle.ownerAccount] }
+        }
+      } else {
+        const conv = this.conversations.get(q.conversationKey)
+        if (
+          conv &&
+          conv.kind === opts.kind &&
+          conv.targetId === cleanTarget &&
+          (opts.kind !== 'channel' || !cleanTeam || conv.teamId === cleanTeam)
+        ) {
+          isMatch = true
+          imTarget = toImTarget(conv)
+        }
+      }
+
+      if (isMatch) {
+        q.cancelled = true
+        q.answered = true
+        q.submitting = false
+        matched.push({ question: q, imTarget })
+      }
+    }
+
+    for (const { question, imTarget } of matched) {
+      if (imTarget && question.messageId) {
+        await this.tuituiManager
+          .modifyInteractive(
+            imTarget,
+            question.messageId,
+            buildLockedCard(`🤖 ${question.botName} 确认已取消`, statusText)
+          )
+          .catch(() => {})
+      }
+    }
+
+    return matched.map((m) => m.question.questionId)
+  }
+
+  /**
    * Dispatches an inbound Tuitui message or card action to an Orca Native Bot webhook
    * with exponential retry (`[0, 600, 1800]` ms) and timeout tracking.
    */
@@ -778,6 +947,12 @@ export class OrcaBotBridge {
     if (!pending) {
       throw new Error(`Unknown or expired request_id: ${params.request_id}`)
     }
+    if (pending.cancelled) {
+      throw new BridgeForbiddenError(CANCELLED_BY_USER_ERROR)
+    }
+    if (pending.revoked) {
+      throw new BridgeForbiddenError('forbidden: request was permanently revoked')
+    }
     if (pending.senderRole === 'group_member') {
       throw new BridgeForbiddenError(
         'forbidden: progress updates are disabled for read-only group member requests'
@@ -821,6 +996,9 @@ export class OrcaBotBridge {
     const pending = this.pendingRequests.get(params.request_id)
     if (!pending || pending.completed) {
       throw new Error(`Unknown or expired request_id: ${params.request_id}`)
+    }
+    if (pending.cancelled) {
+      throw new BridgeForbiddenError(CANCELLED_BY_USER_ERROR)
     }
     if (pending.revoked) {
       throw new BridgeForbiddenError('forbidden: request was permanently revoked')
@@ -922,6 +1100,9 @@ export class OrcaBotBridge {
     const pending = this.pendingRequests.get(params.request_id)
     if (!pending || pending.completed) {
       throw new Error(`Unknown or expired request_id: ${params.request_id}`)
+    }
+    if (pending.cancelled) {
+      throw new BridgeForbiddenError(CANCELLED_BY_USER_ERROR)
     }
     if (pending.revoked) {
       throw new BridgeForbiddenError('forbidden: request was permanently revoked')
@@ -1404,6 +1585,19 @@ export class OrcaBotBridge {
     const imTarget = context?.toTarget ?? resolved.imTarget
     const cardMsgId = context?.messageId ?? question?.messageId
 
+    if (question?.cancelled) {
+      if (imTarget && cardMsgId) {
+        await this.tuituiManager
+          .modifyInteractive(
+            imTarget,
+            cardMsgId,
+            buildLockedCard(`🤖 ${resolved.botName} 确认已取消`, '该决策卡片已取消或失效')
+          )
+          .catch(() => {})
+      }
+      return { ok: false, error: '该决策卡片已被取消，请勿重复提交。' }
+    }
+
     if (question?.answered) {
       if (imTarget && cardMsgId) {
         await this.tuituiManager
@@ -1581,6 +1775,9 @@ export class OrcaBotBridge {
   }
 
   private requestAccessRefusal(req: PendingBotRequest, settings: PluginSettings): string | null {
+    if (req.cancelled) {
+      return CANCELLED_BY_USER_ERROR
+    }
     if (req.revoked) {
       return 'forbidden: request was permanently revoked'
     }

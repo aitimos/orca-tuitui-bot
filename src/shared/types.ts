@@ -1,4 +1,4 @@
-export const PLUGIN_VERSION = '0.2.6'
+export const PLUGIN_VERSION = '0.2.7'
 
 export type AccessMode = 'allowlist' | 'open'
 
@@ -179,6 +179,20 @@ export interface ReplyHandleBinding {
   ownerAccount: string
   pairingRevision: string
   targetBot: string
+  updatedAt: number
+}
+
+export interface ConversationContextState {
+  /** Canonical conversation ID: `direct:<account>` or `group:<groupId>`. */
+  id: string
+  kind: 'direct' | 'group'
+  targetId: string
+  /** Epoch milliseconds when the user cleared this conversation's context. */
+  clearedAt: number
+  /** Optional message ID anchor (confirmation reply or /clear command message) for incremental history lower bound. */
+  clearMsgId?: string
+  /** True until the next eligible admin/operator message successfully dispatches with `[CONTEXT_RESET]`. */
+  resetNoticePending: boolean
   updatedAt: number
 }
 

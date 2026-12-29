@@ -3,9 +3,9 @@
   "manifestVersion": 2,
   "execution": "trusted-worker",
   "id": "tuitui-bot",
-  "name": "Tuitui Bot",
-  "version": "0.2.6",
-  "description": "Lightweight Tuitui (推推) message bridge for Orca Bots over persistent WebSocket plus a built-in local Tuitui MCP server. No workspace or terminal access required.",
+  "name": "Tuitui Bot (Unofficial)",
+  "version": "0.2.7",
+  "description": "Unofficial community plugin bridging Tuitui (推推) with Orca Bots over persistent WebSocket plus a built-in local Tuitui MCP server. Not affiliated with or endorsed by Qihoo 360 or Tuitui. No workspace or terminal access required.",
   "author": {
     "name": "aitimos",
     "url": "https://github.com/aitimos"

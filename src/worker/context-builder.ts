@@ -44,6 +44,8 @@ export interface BuildMessagePromptOptions {
   conversationKind?: ConversationKind
   conversationLabel?: string
   recentGroupMessages?: readonly RecentHistoryItem[]
+  /** When set for non-`group_member` turns, prepends a one-time `[CONTEXT_RESET]` isolation marker. */
+  contextResetAt?: number
   dynamicSecrets?: readonly string[]
   extractor?: MessageExtractor
 }
@@ -73,9 +75,15 @@ export function sanitizeBoundaryMarkers(text: string): string {
   return text
     .replace(/\[\/REFERENCE_CONTEXT\]/gi, '[/REFERENCE_CONTEXT_ESCAPED]')
     .replace(/\[REFERENCE_CONTEXT\b/gi, '[REFERENCE_CONTEXT_ESCAPED')
+    .replace(/\[CONTEXT_RESET\b/gi, '[CONTEXT_RESET_ESCAPED')
     .replace(/\[USER_REQUEST\b/gi, '[USER_REQUEST_ESCAPED')
     .replace(/\[Owner request\]/gi, '[Owner_request_ESCAPED]')
     .replace(/\[Group member request\b/gi, '[Group_member_request_ESCAPED')
+}
+
+export function formatContextResetBanner(clearedAtMs: number): string {
+  const iso = new Date(clearedAtMs).toISOString()
+  return `[CONTEXT_RESET — The user cleared this conversation's context at ${iso}. Ignore earlier turns in this chat and treat the request below as a fresh topic.]`
 }
 
 export function sanitizeGroupMemberName(name?: string, account?: string): string {
@@ -490,7 +498,12 @@ export function buildMessagePrompt(opts: BuildMessagePromptOptions): BuiltPrompt
     opts.dynamicSecrets
   )
 
-  const prompt = referenceBlock ? `${referenceBlock}\n\n${userBlock}` : userBlock
+  const basePrompt = referenceBlock ? `${referenceBlock}\n\n${userBlock}` : userBlock
+  const resetBanner =
+    opts.contextResetAt !== undefined && Number.isFinite(opts.contextResetAt)
+      ? formatContextResetBanner(opts.contextResetAt)
+      : ''
+  const prompt = resetBanner ? `${resetBanner}\n\n${basePrompt}` : basePrompt
 
   return {
     prompt,
@@ -592,10 +605,10 @@ export function buildTeamsPostPrompt(opts: BuildTeamsPostPromptOptions): BuiltPr
     opts.dynamicSecrets
   )
 
-  const prompt = referenceBlock ? `${referenceBlock}\n\n${userBlock}` : userBlock
+  const basePrompt = referenceBlock ? `${referenceBlock}\n\n${userBlock}` : userBlock
 
   return {
-    prompt,
+    prompt: basePrompt,
     userText: redactedUserText,
     referenceContext: referenceBlock,
     media
