@@ -6,7 +6,7 @@ import type { ConversationBinding, McpServerStatus, PluginSettings } from '../sh
 export const DEFAULT_MCP_PORT = 19471
 export const MCP_PROTOCOL_VERSION = '2025-03-26'
 export const MCP_SERVER_NAME = 'orca-tuitui-bot'
-export const MCP_SERVER_VERSION = '0.2.0'
+export const MCP_SERVER_VERSION = '0.2.1'
 
 const LOOPBACK_HOST = '127.0.0.1'
 const MAX_BODY_BYTES = 2 * 1024 * 1024 // 2 MiB

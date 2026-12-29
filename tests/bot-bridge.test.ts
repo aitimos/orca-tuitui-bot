@@ -40,6 +40,17 @@ function createMockTuituiClient() {
       info: async () => ({ uid: 'bot_1', name: 'TuituiTestBot', account: 'tt_bot' }),
       setShortcutCommands: async () => ({ errcode: 0 })
     },
+    user: {
+      search: async (keyword: string) => [
+        { account: 'wangwu', name: `王五(${keyword})`, dept: ['安全研发部'] }
+      ]
+    },
+    group: {
+      robotIn: async () => [{ group_id: 'grp_alpha', name: '核心架构群' }],
+      members: async () => [
+        { uid: 'u1', account: 'wangwu', name: '王五', role: 'member', is_bot: false, dept: ['安全研发部'] }
+      ]
+    },
     event: {
       subscribe: (handlers: { onConnected?: () => void }) => {
         onConnectedCb = handlers.onConnected
@@ -262,7 +273,27 @@ describe('Worker v0.2.0 mountWorker integration (4 minimal capabilities)', () =>
       const lastMsg = mock.sentTexts[mock.sentTexts.length - 1] as { to: { accounts?: string[] } }
       assert.deepEqual(lastMsg.to, { accounts: ['alice_owner'] })
 
-      // 5. Export diagnostics: zero secrets, zero raw appId, zero account/group IDs
+      // 5. Directory lookup RPCs (searchUsers, listRobotGroups, listGroupMembers, addAccountAccess)
+      const searchRes = await w.request('tuitui.searchUsers', { keyword: '王五' })
+      assert.equal(searchRes.ok, true)
+      assert.equal(searchRes.users[0]?.account, 'wangwu')
+
+      const groupRes = await w.request('tuitui.listRobotGroups')
+      assert.equal(groupRes.ok, true)
+      assert.equal(groupRes.groups[0]?.name, '核心架构群')
+      assert.equal(groupRes.groups[0]?.inAllowlist, true)
+
+      const memRes = await w.request('tuitui.listGroupMembers', { groupId: 'grp_alpha' })
+      assert.equal(memRes.ok, true)
+      assert.equal(memRes.members[0]?.name, '王五')
+
+      await w.request('tuitui.addAccountAccess', {
+        account: 'wangwu',
+        role: 'operator',
+        name: '王五'
+      })
+
+      // 6. Export diagnostics: zero secrets, zero raw appId, zero account/group IDs or cached names
       const diag = await w.request('tuitui.exportDiagnostics')
       const diagStr = JSON.stringify(diag)
       assert.equal(diagStr.includes('super_secret_token_999'), false)
@@ -270,6 +301,8 @@ describe('Worker v0.2.0 mountWorker integration (4 minimal capabilities)', () =>
       assert.equal(diagStr.includes('app_real_987654321'), false)
       assert.equal(diagStr.includes('alice_owner'), false)
       assert.equal(diagStr.includes('grp_alpha'), false)
+      assert.equal(diagStr.includes('核心架构群'), false)
+      assert.equal(diagStr.includes('wangwu'), false)
 
       // Zero host capability refusals under the 4-capability manifest!
       assert.deepEqual(w.refusals, [])

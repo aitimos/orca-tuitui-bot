@@ -39,6 +39,9 @@ export const STORAGE_KEY_REPLY_HANDLES = 'tuitui.replyHandles.v1'
 export const STORAGE_KEY_ROUTE_VERIFIED = 'tuitui.routeVerified.v1'
 export const STORAGE_KEY_DISCOVERED_TARGETS = 'tuitui.discoveredTargets.v1'
 export const STORAGE_KEY_SETUP = 'tuitui.setup.v1'
+export const STORAGE_KEY_DIRECTORY_CACHE = 'tuitui.directoryCache.v1'
+
+export const MAX_DIRECTORY_CACHE_PER_BUCKET = 200
 
 export const SECRET_KEY_APP_SECRET = 'app_secret'
 export const SECRET_KEY_BOT_WEBHOOK_PREFIX = 'bot_webhook:'
@@ -80,6 +83,15 @@ export interface PersistedConversationRef {
 
 export interface SetupMetaState {
   mcpLastSeenAt?: number
+}
+
+export interface DirectoryNameCache {
+  /** Lowercased account -> display name */
+  users: Record<string, string>
+  /** groupId -> group name */
+  groups: Record<string, string>
+  /** channelId or teamId:channelId -> channel/team display name */
+  channels: Record<string, string>
 }
 
 export interface DiagnosticsMetadata {
@@ -702,6 +714,79 @@ export class ConfigStore {
   }
 
   // ---------------------------------------------------------------------------
+  // Directory Name Cache (tuitui.directoryCache.v1)
+  // ---------------------------------------------------------------------------
+
+  async getDirectoryCache(): Promise<DirectoryNameCache> {
+    const raw = await this.orca.storage.get(STORAGE_KEY_DIRECTORY_CACHE)
+    if (!isPlainObject(raw)) {
+      return { users: {}, groups: {}, channels: {} }
+    }
+    const readMap = (bucket: unknown): Record<string, string> => {
+      if (!isPlainObject(bucket)) return {}
+      const out: Record<string, string> = {}
+      for (const [k, v] of Object.entries(bucket)) {
+        if (typeof v === 'string' && k.trim() && v.trim()) {
+          out[k.trim()] = v.trim()
+        }
+      }
+      return out
+    }
+    return {
+      users: readMap(raw.users),
+      groups: readMap(raw.groups),
+      channels: readMap(raw.channels)
+    }
+  }
+
+  async rememberDirectoryNames(patch: {
+    users?: Record<string, string>
+    groups?: Record<string, string>
+    channels?: Record<string, string>
+  }): Promise<DirectoryNameCache> {
+    const current = await this.getDirectoryCache()
+    let changed = false
+
+    const mergeBucket = (
+      target: Record<string, string>,
+      entries: Record<string, string> | undefined,
+      lowercaseKey: boolean
+    ): Record<string, string> => {
+      if (!entries) return target
+      const next = { ...target }
+      for (const [rawKey, rawVal] of Object.entries(entries)) {
+        const key = lowercaseKey ? rawKey.trim().toLowerCase() : rawKey.trim()
+        const val = truncateText(rawVal.trim(), 120, 'head').text
+        if (!key || !val) continue
+        if (next[key] !== val) {
+          next[key] = val
+          changed = true
+        }
+      }
+      const keys = Object.keys(next)
+      if (keys.length > MAX_DIRECTORY_CACHE_PER_BUCKET) {
+        const trimmed: Record<string, string> = {}
+        for (const k of keys.slice(keys.length - MAX_DIRECTORY_CACHE_PER_BUCKET)) {
+          trimmed[k] = next[k]
+        }
+        return trimmed
+      }
+      return next
+    }
+
+    const updated: DirectoryNameCache = {
+      users: mergeBucket(current.users, patch.users, true),
+      groups: mergeBucket(current.groups, patch.groups, false),
+      channels: mergeBucket(current.channels, patch.channels, false)
+    }
+
+    if (changed) {
+      await this.orca.storage.set(STORAGE_KEY_DIRECTORY_CACHE, toJsonValue(updated))
+    }
+    return updated
+  }
+
+  // ---------------------------------------------------------------------------
   // Audit Logs (tuitui.auditLogs.v1)
   // ---------------------------------------------------------------------------
 
@@ -832,7 +917,8 @@ export class ConfigStore {
       discoveredTargets,
       verifications,
       conversations,
-      replyHandles
+      replyHandles,
+      directoryCache
     ] = await Promise.all([
       this.getSettings(),
       this.hasAppSecret(),
@@ -843,7 +929,8 @@ export class ConfigStore {
       this.listDiscoveredTargets(),
       this.listRouteVerifications(),
       this.listPersistedConversations(),
-      this.listReplyHandles()
+      this.listReplyHandles(),
+      this.getDirectoryCache()
     ])
 
     const redactedBotProfile: BotProfile | null = meta.botProfile
@@ -876,6 +963,12 @@ export class ConfigStore {
       ...Object.keys(memberAllowlistRaw),
       ...Object.values(memberAllowlistRaw).flat(),
       ...discoveredTargets.flatMap((d) => [d.targetId, d.teamId ?? '', d.name ?? '']),
+      ...Object.keys(directoryCache.users),
+      ...Object.values(directoryCache.users),
+      ...Object.keys(directoryCache.groups),
+      ...Object.values(directoryCache.groups),
+      ...Object.keys(directoryCache.channels),
+      ...Object.values(directoryCache.channels),
       ...bindings.flatMap((b) => [b.targetId, b.teamId ?? '', b.label]),
       ...auditLogs.flatMap((log) => [log.actor ?? '', log.conversationId ?? ''])
     ].filter((t) => t.trim().length >= 2)

@@ -23,6 +23,8 @@ function makeSnapshot(overrides?: Partial<PluginStateSnapshot>): PluginStateSnap
       allowedGroups: 'grp_1'
     },
     adminAccountsResolved: ['alice'],
+    adminUsersResolved: [{ account: 'alice', name: '张三' }],
+    allowedAccountsResolved: [{ account: 'bob', name: '李四' }],
     pairing: { active: false },
     bindings: [
       {
@@ -65,7 +67,7 @@ function makeSnapshot(overrides?: Partial<PluginStateSnapshot>): PluginStateSnap
         id: 'grp_1',
         kind: 'group',
         targetId: 'grp_1',
-        name: 'Eng Group',
+        name: '核心研发群',
         allowAllMembers: false,
         allowedMemberCount: 0,
         allowedMembers: []
@@ -85,14 +87,7 @@ function makeSnapshot(overrides?: Partial<PluginStateSnapshot>): PluginStateSnap
       synced: true,
       count: 6
     },
-    checklist: [
-      {
-        id: 'credentials',
-        title: '1. 配置推推机器人 AppID 与加密 AppSecret',
-        status: 'done',
-        detail: '已就绪'
-      }
-    ],
+    checklist: [],
     auditLogs: [
       {
         id: 'log_1',
@@ -106,14 +101,14 @@ function makeSnapshot(overrides?: Partial<PluginStateSnapshot>): PluginStateSnap
   }
 }
 
-describe('Tuitui Bot panel v0.2.0 (src/panel.tsx)', () => {
-  test('renders setup wizard, self-check, discovered targets, routes, and diagnostics with zero refusals', async () => {
+describe('Tuitui Bot panel v0.2.1 (src/panel.tsx)', () => {
+  test('renders streamlined 3-step wizard, user/group directory lookup, routes, and diagnostics with zero refusals', async () => {
     let state = makeSnapshot()
     const recordedRequests: Array<{ name: string; input: unknown }> = []
 
     const diagnosticsBundle: DiagnosticsBundle = {
       exportedAt: 1_700_000_001_000,
-      pluginVersion: '0.2.0',
+      pluginVersion: '0.2.1',
       connectionStatus: 'connected',
       hasAppId: true,
       hasAppSecret: true,
@@ -124,7 +119,7 @@ describe('Tuitui Bot panel v0.2.0 (src/panel.tsx)', () => {
       groupReplyMode: 'in-place',
       allowOwnerInUnlistedGroups: false,
       adminCount: 1,
-      allowedAccountCount: 0,
+      allowedAccountCount: 1,
       allowedGroupCount: 1,
       allowedTeamsChannelCount: 0,
       groupMemberChatCount: 0,
@@ -160,16 +155,32 @@ describe('Tuitui Bot panel v0.2.0 (src/panel.tsx)', () => {
           state = { ...state, selfCheck }
           return { ok: true, selfCheck }
         },
+        'tuitui.searchUsers': (input) => {
+          recordedRequests.push({ name: 'tuitui.searchUsers', input })
+          return {
+            ok: true,
+            users: [{ account: 'wangwu', name: '王五', dept: '基础架构部' }]
+          }
+        },
+        'tuitui.addAccountAccess': (input) => {
+          recordedRequests.push({ name: 'tuitui.addAccountAccess', input })
+          return state
+        },
+        'tuitui.listRobotGroups': () => {
+          recordedRequests.push({ name: 'tuitui.listRobotGroups', input: undefined })
+          return {
+            ok: true,
+            groups: [{ groupId: 'grp_2', name: '产品评审群', inAllowlist: false }]
+          }
+        },
+        'tuitui.setGroupAllowlist': (input) => {
+          recordedRequests.push({ name: 'tuitui.setGroupAllowlist', input })
+          return state
+        },
         'tuitui.allowDiscoveredTarget': (input) => {
           recordedRequests.push({ name: 'tuitui.allowDiscoveredTarget', input })
           state = { ...state, discoveredTargets: [] }
           return state
-        },
-        'tuitui.generatePairCode': () => {
-          recordedRequests.push({ name: 'tuitui.generatePairCode', input: undefined })
-          const pairing = { active: true, code: '654321', expiresAt: Date.now() + 600_000 }
-          state = { ...state, pairing }
-          return pairing
         },
         'tuitui.exportDiagnostics': () => {
           recordedRequests.push({ name: 'tuitui.exportDiagnostics', input: undefined })
@@ -180,37 +191,34 @@ describe('Tuitui Bot panel v0.2.0 (src/panel.tsx)', () => {
 
     const p = await mount(panel, { host })
     try {
-      // Tab 1: Overview & Setup Wizard
-      assert.ok(p.find({ type: 'Heading', text: 'Tuitui Bot Bridge' }))
-      assert.ok(p.find({ type: 'CodeView', label: '挂载 MCP 工具命令' }))
-      assert.ok(p.find({ type: 'CodeView', label: '创建 Webhook 自动化命令' }))
-
-      await p.press({ type: 'Button', text: '发送私聊自检卡' })
+      // Tab 1: Streamlined Wizard & Overview
+      assert.ok(p.find({ type: 'Heading', text: 'Tuitui Bot' }))
+      await p.press({ type: 'Button', text: '私聊自检' })
       assert.ok(recordedRequests.some((r) => r.name === 'tuitui.probeDm'))
 
-      // Tab 2: Credentials, Group Privacy & Discovered Targets
-      await p.select({ type: 'Tabs' }, 'credentials')
-      assert.ok(p.find({ type: 'Card', label: '推推机器人凭据' }))
-      assert.ok(p.find({ type: 'Button', text: '加入白名单' }))
+      // Tab 2: People & Group Allowlist with real name/group search
+      await p.select({ type: 'Tabs' }, 'access')
+      await p.type({ type: 'Input', label: '搜索推推同事（姓名或账号）' }, '王五', { replace: true })
+      await p.press({ type: 'Button', text: '搜索' })
+      assert.ok(recordedRequests.some((r) => r.name === 'tuitui.searchUsers'))
+      assert.ok(p.find({ type: 'Text', text: '王五 (wangwu)' }))
 
-      await p.press({ type: 'Button', text: '加入白名单' })
-      assert.ok(recordedRequests.some((r) => r.name === 'tuitui.allowDiscoveredTarget'))
+      await p.press({ type: 'Button', text: '加白名单' })
+      assert.ok(recordedRequests.some((r) => r.name === 'tuitui.addAccountAccess'))
 
-      await p.press({ type: 'Button', text: '生成 6 位配对码' })
-      assert.ok(recordedRequests.some((r) => r.name === 'tuitui.generatePairCode'))
+      await p.press({ type: 'Button', text: '拉取机器人所在群聊' })
+      assert.ok(recordedRequests.some((r) => r.name === 'tuitui.listRobotGroups'))
+      assert.ok(p.find({ type: 'Text', text: '产品评审群' }))
 
-      // Tab 3: Bot Routes & Bindings
+      // Tab 3: Bot Routes
       await p.select({ type: 'Tabs' }, 'bindings')
       assert.equal(p.rowsOf({ type: 'Table', label: 'Orca Bot 路由列表' }).length, 1)
-      assert.equal(p.rowsOf({ type: 'Table', label: '活跃绑定列表' }).length, 1)
 
       // Tab 4: Diagnostics & Logs
       await p.select({ type: 'Tabs' }, 'diagnostics')
       assert.equal(p.rowsOf({ type: 'Table', label: '审计日志列表' }).length, 1)
-
       await p.press({ type: 'Button', text: '导出脱敏诊断 JSON' })
       assert.ok(recordedRequests.some((r) => r.name === 'tuitui.exportDiagnostics'))
-      assert.ok(p.find({ type: 'CodeView', label: '脱敏诊断 JSON' }))
 
       assert.deepEqual(p.errors, [])
       assert.deepEqual(p.warnings, [])

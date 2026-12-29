@@ -5,10 +5,13 @@ import type {
   AllowedTargetSummary,
   ConversationBinding,
   DiagnosticsBundle,
+  DirectoryUserItem,
+  GroupMemberItem,
   GroupReplyMode,
   OrcaBotRouteMeta,
   PluginSettings,
   PluginStateSnapshot,
+  RobotGroupItem,
   SetupChecklistItem
 } from '../shared/types.js'
 import {
@@ -30,7 +33,8 @@ import { CommandRouter } from './command-router.js'
 import {
   appendAllowlistEntry,
   ConfigStore,
-  removeAllowlistEntry
+  removeAllowlistEntry,
+  type DirectoryNameCache
 } from './config-store.js'
 import {
   canonicalChannelTargetKey,
@@ -42,7 +46,7 @@ import { isSensitiveLocalPath, maskWebhookUrl, redactSecrets } from './redact.js
 import { TeamsPostHandler } from './teams-handler.js'
 import { TuituiManager, type TuituiClientFactory } from './tuitui-manager.js'
 
-export const PLUGIN_VERSION = '0.2.0'
+export const PLUGIN_VERSION = '0.2.1'
 const MCP_ACTIVITY_THROTTLE_MS = 60_000
 
 export interface WorkerRuntimeOverrides {
@@ -107,21 +111,50 @@ function isValidHttpUrl(raw: string): boolean {
   }
 }
 
+function normalizeUserSearchItem(raw: Record<string, unknown>): DirectoryUserItem | null {
+  const accountCandidates = [raw.account, raw.user_account, raw.username, raw.login, raw.uid]
+  const account = accountCandidates.find((v): v is string => typeof v === 'string' && v.trim().length > 0)?.trim()
+  if (!account) return null
+
+  const nameCandidates = [raw.name, raw.real_name, raw.nickname, raw.display_name, raw.user_name]
+  const name = nameCandidates.find((v): v is string => typeof v === 'string' && v.trim().length > 0)?.trim()
+
+  let dept: string | undefined
+  if (Array.isArray(raw.dept)) {
+    const joined = raw.dept
+      .map((d) => (typeof d === 'string' ? d.trim() : ''))
+      .filter(Boolean)
+      .join(' / ')
+    if (joined) dept = joined
+  } else if (typeof raw.dept === 'string' && raw.dept.trim()) {
+    dept = raw.dept.trim()
+  } else if (typeof raw.department === 'string' && raw.department.trim()) {
+    dept = raw.department.trim()
+  }
+
+  return {
+    account,
+    ...(name ? { name } : {}),
+    ...(dept ? { dept } : {})
+  }
+}
+
 function buildAllowedTargetsSummary(
   settings: PluginSettings,
-  bindings: readonly ConversationBinding[]
+  bindings: readonly ConversationBinding[],
+  directoryCache: DirectoryNameCache
 ): AllowedTargetSummary[] {
   const allowedGroups = parseAccessList(settings.allowedGroups)
   const allowedChannels = parseAccessList(settings.allowedTeamsChannels)
   const wholeSet = new Set(effectiveGroupMemberChatIds(settings))
   const memberMap = effectiveGroupMemberAllowlist(settings)
 
-  const nameByGroup = new Map<string, string>()
-  const nameByChannel = new Map<string, string>()
+  const nameByGroup = new Map<string, string>(Object.entries(directoryCache.groups))
+  const nameByChannel = new Map<string, string>(Object.entries(directoryCache.channels))
   for (const b of bindings) {
-    if (b.kind === 'group') {
+    if (b.kind === 'group' && b.label && b.label !== b.targetId) {
       nameByGroup.set(b.targetId, b.label)
-    } else if (b.kind === 'channel') {
+    } else if (b.kind === 'channel' && b.label && b.label !== b.targetId) {
       nameByChannel.set(canonicalChannelTargetKey(b.targetId, b.teamId), b.label)
       nameByChannel.set(b.targetId, b.label)
     }
@@ -610,7 +643,8 @@ export async function createWorkerRuntime(
       rawRoutes,
       auditLogs,
       discoveredTargets,
-      setupMeta
+      setupMeta,
+      directoryCache
     ] = await Promise.all([
       configStore.getSettings(),
       configStore.hasAppSecret(),
@@ -618,11 +652,22 @@ export async function createWorkerRuntime(
       configStore.listBotRoutes(),
       configStore.listAuditLogs(),
       configStore.listDiscoveredTargets(),
-      configStore.getSetupMeta()
+      configStore.getSetupMeta(),
+      configStore.getDirectoryCache()
     ])
 
     const botRoutes = await enrichBotRoutes(rawRoutes, settings)
     const adminAccountsResolved = parseAccessList(settings.adminAccounts)
+    const adminUsersResolved: DirectoryUserItem[] = adminAccountsResolved.map((account) => {
+      const cachedName = directoryCache.users[account.toLowerCase()]
+      return cachedName ? { account, name: cachedName } : { account }
+    })
+    const allowedAccountsResolved: DirectoryUserItem[] = parseAccessList(
+      settings.allowedAccounts
+    ).map((account) => {
+      const cachedName = directoryCache.users[account.toLowerCase()]
+      return cachedName ? { account, name: cachedName } : { account }
+    })
     const connectionStatus = tuituiManager.getStatus()
     const lastError = tuituiManager.getLastError()
     const connectedAt = tuituiManager.getConnectedAt()
@@ -652,6 +697,8 @@ export async function createWorkerRuntime(
       botProfile: tuituiManager.getBotProfile(),
       settings,
       adminAccountsResolved,
+      adminUsersResolved,
+      allowedAccountsResolved,
       pairing: pairingManager.getState(),
       bindings,
       botRoutes,
@@ -659,7 +706,7 @@ export async function createWorkerRuntime(
       ...(selfCheck ? { selfCheck } : {}),
       ...(setupMeta.mcpLastSeenAt !== undefined ? { mcpLastSeenAt: setupMeta.mcpLastSeenAt } : {}),
       discoveredTargets,
-      allowedTargets: buildAllowedTargetsSummary(settings, bindings),
+      allowedTargets: buildAllowedTargetsSummary(settings, bindings, directoryCache),
       groupMemberChatIdsResolved: effectiveGroupMemberChatIds(settings),
       groupMemberAllowlistResolved: effectiveGroupMemberAllowlist(settings),
       mcpServer: mcpStatus,
@@ -714,8 +761,25 @@ export async function createWorkerRuntime(
   )
 
   cleanupCallbacks.push(
-    tuituiManager.onStatusChange(() => {
+    tuituiManager.onStatusChange((nextStatus) => {
       if (disposed) return
+      if (nextStatus === 'connected') {
+        const client = tuituiManager.getClient()
+        if (client?.group?.robotIn) {
+          void client.group
+            .robotIn()
+            .then(async (groups) => {
+              if (!Array.isArray(groups) || groups.length === 0) return
+              const map: Record<string, string> = {}
+              for (const g of groups) {
+                if (g.group_id && g.name) map[g.group_id] = g.name
+              }
+              await configStore.rememberDirectoryNames({ groups: map })
+              if (!disposed) void broadcastState().catch(() => {})
+            })
+            .catch(() => {})
+        }
+      }
       void broadcastState().catch(() => {})
     })
   )
@@ -913,10 +977,16 @@ export async function createWorkerRuntime(
       if (item.kind === 'group') {
         const nextGroups = appendAllowlistEntry(settings.allowedGroups, item.targetId)
         await configStore.updateSettings({ allowedGroups: nextGroups })
+        if (item.name) {
+          await configStore.rememberDirectoryNames({ groups: { [item.targetId]: item.name } })
+        }
       } else {
         const canonical = canonicalChannelTargetKey(item.targetId, item.teamId)
         const nextChannels = appendAllowlistEntry(settings.allowedTeamsChannels, canonical)
         await configStore.updateSettings({ allowedTeamsChannels: nextChannels })
+        if (item.name) {
+          await configStore.rememberDirectoryNames({ channels: { [canonical]: item.name } })
+        }
       }
 
       await configStore.removeDiscoveredTarget(item.id)
@@ -1048,6 +1118,227 @@ export async function createWorkerRuntime(
         level: 'info',
         category: 'auth',
         message: `${enabled ? 'Enabled' : 'Disabled'} Owner one-off @bot in unlisted groups/channels`
+      })
+      return broadcastState()
+    })
+  )
+
+  // Directory lookup & one-click allowlist management RPCs
+  disposables.push(
+    orca.panels.handle('tuitui.searchUsers', async (input) => {
+      const keyword = input?.keyword?.trim() ?? ''
+      if (!keyword) {
+        return { ok: true, users: [] }
+      }
+      const client = tuituiManager.getClient()
+      if (!client?.user?.search) {
+        return { ok: false, users: [], error: '请先连接推推机器人后再搜索同事。' }
+      }
+      try {
+        const rawList = await client.user.search(keyword)
+        const users: DirectoryUserItem[] = []
+        const nameCache: Record<string, string> = {}
+        const seen = new Set<string>()
+        for (const item of rawList) {
+          const parsed = normalizeUserSearchItem(item)
+          if (!parsed) continue
+          const lower = parsed.account.toLowerCase()
+          if (seen.has(lower)) continue
+          seen.add(lower)
+          users.push(parsed)
+          if (parsed.name) nameCache[lower] = parsed.name
+        }
+        if (Object.keys(nameCache).length > 0) {
+          await configStore.rememberDirectoryNames({ users: nameCache }).catch(() => {})
+        }
+        return { ok: true, users: users.slice(0, 30) }
+      } catch (err) {
+        const msg = redactSecrets(
+          err instanceof Error ? err.message : String(err),
+          configStore.getCachedDynamicSecrets()
+        )
+        return { ok: false, users: [], error: msg }
+      }
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('tuitui.listRobotGroups', async () => {
+      const client = tuituiManager.getClient()
+      if (!client?.group?.robotIn) {
+        return { ok: false, groups: [], error: '请先连接推推机器人后再拉取所在群聊。' }
+      }
+      try {
+        const [rawGroups, settings] = await Promise.all([
+          client.group.robotIn(),
+          configStore.getSettings()
+        ])
+        const allowedSet = new Set(parseAccessList(settings.allowedGroups))
+        const nameCache: Record<string, string> = {}
+        const groups: RobotGroupItem[] = []
+        for (const g of rawGroups) {
+          const groupId = String(g.group_id ?? '').trim()
+          if (!groupId) continue
+          const name = String(g.name ?? '').trim() || groupId
+          nameCache[groupId] = name
+          groups.push({
+            groupId,
+            name,
+            inAllowlist: allowedSet.has(groupId)
+          })
+        }
+        if (Object.keys(nameCache).length > 0) {
+          await configStore.rememberDirectoryNames({ groups: nameCache }).catch(() => {})
+          await broadcastState()
+        }
+        return { ok: true, groups }
+      } catch (err) {
+        const msg = redactSecrets(
+          err instanceof Error ? err.message : String(err),
+          configStore.getCachedDynamicSecrets()
+        )
+        return { ok: false, groups: [], error: msg }
+      }
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('tuitui.listGroupMembers', async (input) => {
+      const groupId = input?.groupId?.trim() ?? ''
+      if (!groupId) {
+        return { ok: false, members: [], error: 'groupId 不能为空。' }
+      }
+      const client = tuituiManager.getClient()
+      if (!client?.group?.members) {
+        return { ok: false, members: [], error: '请先连接推推机器人后再查询群成员。' }
+      }
+      try {
+        const rawMembers = await client.group.members(groupId)
+        const nameCache: Record<string, string> = {}
+        const members: GroupMemberItem[] = rawMembers
+          .filter((m) => Boolean(m.account?.trim()))
+          .map((m) => {
+            const account = m.account.trim()
+            const name = m.name?.trim() || account
+            nameCache[account.toLowerCase()] = name
+            return {
+              account,
+              name,
+              role: m.role ?? '',
+              dept: Array.isArray(m.dept) ? m.dept : [],
+              isBot: Boolean(m.is_bot)
+            }
+          })
+        if (Object.keys(nameCache).length > 0) {
+          await configStore.rememberDirectoryNames({ users: nameCache }).catch(() => {})
+        }
+        return { ok: true, members }
+      } catch (err) {
+        const msg = redactSecrets(
+          err instanceof Error ? err.message : String(err),
+          configStore.getCachedDynamicSecrets()
+        )
+        return { ok: false, members: [], error: msg }
+      }
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('tuitui.addAccountAccess', async (input) => {
+      const account = input?.account?.trim() ?? ''
+      if (!account) {
+        throw toJsonError('invalid_params', '账号不能为空。')
+      }
+      const settings = await configStore.getSettings()
+      if (input.name?.trim()) {
+        await configStore.rememberDirectoryNames({
+          users: { [account.toLowerCase()]: input.name.trim() }
+        })
+      }
+      const field = input.role === 'admin' ? 'adminAccounts' : 'allowedAccounts'
+      const currentList = parseAccessList(settings[field])
+      const exists = currentList.some((a) => a.toLowerCase() === account.toLowerCase())
+      const nextValue = exists ? currentList.join(', ') : [...currentList, account].join(', ')
+      const nextSettings = await configStore.updateSettings({ [field]: nextValue })
+      accessControl.updateSettings(nextSettings)
+      await configStore.appendAuditLog({
+        level: 'info',
+        category: 'auth',
+        message: `Added account to ${input.role === 'admin' ? 'adminAccounts' : 'allowedAccounts'}`
+      })
+      return broadcastState()
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('tuitui.removeAccountAccess', async (input) => {
+      const account = input?.account?.trim() ?? ''
+      if (!account) {
+        throw toJsonError('invalid_params', '账号不能为空。')
+      }
+      const settings = await configStore.getSettings()
+      const field = input.role === 'admin' ? 'adminAccounts' : 'allowedAccounts'
+      const nextValue = parseAccessList(settings[field])
+        .filter((a) => a.toLowerCase() !== account.toLowerCase())
+        .join(', ')
+      const nextSettings = await configStore.updateSettings({ [field]: nextValue })
+      accessControl.updateSettings(nextSettings)
+      await botBridge.closeRevokedScopedRequests()
+      await configStore.appendAuditLog({
+        level: 'info',
+        category: 'auth',
+        message: `Removed account from ${input.role === 'admin' ? 'adminAccounts' : 'allowedAccounts'}`
+      })
+      return broadcastState()
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('tuitui.setGroupAllowlist', async (input) => {
+      const groupId = input?.groupId?.trim() ?? ''
+      if (!groupId) {
+        throw toJsonError('invalid_params', 'groupId 不能为空。')
+      }
+      const settings = await configStore.getSettings()
+      if (input.name?.trim()) {
+        await configStore.rememberDirectoryNames({ groups: { [groupId]: input.name.trim() } })
+      }
+      const nextGroups = input.enabled
+        ? appendAllowlistEntry(settings.allowedGroups, groupId)
+        : removeAllowlistEntry(settings.allowedGroups, groupId)
+      const nextSettings = await configStore.updateSettings({ allowedGroups: nextGroups })
+      if (input.enabled) {
+        await configStore.removeDiscoveredTarget(`group:${groupId}`).catch(() => {})
+      }
+      accessControl.updateSettings(nextSettings)
+      if (!input.enabled) {
+        await botBridge.closeRevokedScopedRequests()
+      }
+      await configStore.appendAuditLog({
+        level: 'info',
+        category: 'auth',
+        message: `${input.enabled ? 'Added' : 'Removed'} group in allowlist`
+      })
+      return broadcastState()
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('tuitui.removeAllowedTarget', async (input) => {
+      const id = input?.id?.trim() ?? ''
+      if (!id) {
+        throw toJsonError('invalid_params', 'target id 不能为空。')
+      }
+      const settings = await configStore.getSettings()
+      const field = input.kind === 'channel' ? 'allowedTeamsChannels' : 'allowedGroups'
+      const nextVal = removeAllowlistEntry(settings[field], id)
+      const nextSettings = await configStore.updateSettings({ [field]: nextVal })
+      accessControl.updateSettings(nextSettings)
+      await botBridge.closeRevokedScopedRequests()
+      await configStore.appendAuditLog({
+        level: 'info',
+        category: 'auth',
+        message: `Removed ${input.kind} from allowlist`
       })
       return broadcastState()
     })

@@ -134,6 +134,26 @@ export interface DiscoveredTarget {
   adminMentioned?: boolean
 }
 
+export interface DirectoryUserItem {
+  account: string
+  name?: string
+  dept?: string
+}
+
+export interface RobotGroupItem {
+  groupId: string
+  name: string
+  inAllowlist: boolean
+}
+
+export interface GroupMemberItem {
+  account: string
+  name: string
+  role: string
+  dept: string[]
+  isBot: boolean
+}
+
 export interface AllowedTargetSummary {
   /** Canonical target identifier used in groupMemberChatIds / groupMemberAllowlist (groupId or teamId:channelId / channelId). */
   id: string
@@ -281,6 +301,8 @@ export interface PluginStateSnapshot {
   botProfile: BotProfile | null
   settings: PluginSettings
   adminAccountsResolved: string[]
+  adminUsersResolved: DirectoryUserItem[]
+  allowedAccountsResolved: DirectoryUserItem[]
   pairing: PairingState
   bindings: ConversationBinding[]
   botRoutes: OrcaBotRouteMeta[]

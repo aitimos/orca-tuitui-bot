@@ -3,10 +3,13 @@ import type {
   BotProfile,
   ConversationBinding,
   DiagnosticsBundle,
+  DirectoryUserItem,
+  GroupMemberItem,
   GroupReplyMode,
   OrcaBotRouteMeta,
   PairingState,
   PluginStateSnapshot,
+  RobotGroupItem,
   SelfCheckSnapshot
 } from './types.js'
 
@@ -100,6 +103,64 @@ declare module 'orca' {
     'tuitui.setOwnerUnlistedGroupAccess': {
       input: {
         enabled: boolean
+      }
+      output: PluginStateSnapshot
+    }
+    'tuitui.searchUsers': {
+      input: {
+        keyword: string
+      }
+      output: {
+        ok: boolean
+        users: DirectoryUserItem[]
+        error?: string
+      }
+    }
+    'tuitui.listRobotGroups': {
+      input?: undefined
+      output: {
+        ok: boolean
+        groups: RobotGroupItem[]
+        error?: string
+      }
+    }
+    'tuitui.listGroupMembers': {
+      input: {
+        groupId: string
+      }
+      output: {
+        ok: boolean
+        members: GroupMemberItem[]
+        error?: string
+      }
+    }
+    'tuitui.addAccountAccess': {
+      input: {
+        account: string
+        role: 'admin' | 'operator'
+        name?: string
+      }
+      output: PluginStateSnapshot
+    }
+    'tuitui.removeAccountAccess': {
+      input: {
+        account: string
+        role: 'admin' | 'operator'
+      }
+      output: PluginStateSnapshot
+    }
+    'tuitui.setGroupAllowlist': {
+      input: {
+        groupId: string
+        name?: string
+        enabled: boolean
+      }
+      output: PluginStateSnapshot
+    }
+    'tuitui.removeAllowedTarget': {
+      input: {
+        kind: 'group' | 'channel'
+        id: string
       }
       output: PluginStateSnapshot
     }
