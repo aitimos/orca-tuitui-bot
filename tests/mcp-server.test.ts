@@ -1,0 +1,324 @@
+import http from 'node:http'
+import { assert, describe, test } from 'orca/testing'
+import { DEFAULT_PLUGIN_SETTINGS, type ConversationBinding, type PluginSettings } from '../src/shared/types.js'
+import { MCP_TOOLS, TuituiMcpServer, type McpServerDeps } from '../src/worker/mcp-server.js'
+import { isSensitiveLocalPath } from '../src/worker/redact.js'
+
+interface RawHttpResult {
+  status: number
+  headers: http.IncomingHttpHeaders
+  body: string
+  json: unknown
+}
+
+function sendRawHttp(opts: {
+  port: number
+  path: string
+  method?: string
+  headers?: Record<string, string>
+  body?: unknown
+}): Promise<RawHttpResult> {
+  return new Promise((resolve, reject) => {
+    const payload =
+      opts.body === undefined
+        ? ''
+        : typeof opts.body === 'string'
+          ? opts.body
+          : JSON.stringify(opts.body)
+
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port: opts.port,
+        path: opts.path,
+        method: opts.method ?? 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(payload ? { 'Content-Length': String(Buffer.byteLength(payload, 'utf8')) } : {}),
+          ...opts.headers
+        }
+      },
+      (res) => {
+        const chunks: Buffer[] = []
+        res.on('data', (c: Buffer) => chunks.push(c))
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8')
+          let parsed: unknown = null
+          try {
+            parsed = text ? JSON.parse(text) : null
+          } catch {
+            parsed = null
+          }
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body: text,
+            json: parsed
+          })
+        })
+      }
+    )
+
+    req.on('error', reject)
+    if (payload) req.write(payload)
+    req.end()
+  })
+}
+
+describe('TuituiMcpServer (Streamable HTTP JSON-RPC 2.0)', () => {
+  test('handles initialize, notifications/initialized, tools/list, tools/call, security & anti-DNS-rebinding', async () => {
+    const settings: PluginSettings = {
+      ...DEFAULT_PLUGIN_SETTINGS,
+      mcpAllowAnyTarget: false
+    }
+    const bindings: ConversationBinding[] = [
+      {
+        id: 'direct:alice',
+        kind: 'direct',
+        targetId: 'alice',
+        label: 'Alice',
+        mode: 'workspace',
+        workspaceId: 'ws_1',
+        notifyStates: ['blocked', 'done'],
+        updatedAt: 1000
+      }
+    ]
+    const calls = {
+      sendMessage: [] as unknown[],
+      uploadFileSpace: [] as unknown[],
+      bridgeComplete: [] as unknown[]
+    }
+
+    const deps: McpServerDeps = {
+      isConnected: () => true,
+      getSettings: async () => ({ ...settings }),
+      listBindings: async () => bindings,
+      isTargetAllowed: async (kind, targetId) =>
+        (kind === 'account' && targetId === 'alice') || (kind === 'team' && targetId === 'team_allowed'),
+      isSensitivePath: (filePath) => isSensitiveLocalPath(filePath),
+      onAudit: async () => {},
+      sendMessage: async (p) => {
+        calls.sendMessage.push(p)
+        return { ok: true, msgid: 'sent_1' }
+      },
+      getChatHistory: async () => ({ msgs: [] }),
+      sendTeamsPost: async () => ({ ok: true }),
+      getTeamsPostChain: async () => [],
+      listFileSpace: async () => [],
+      uploadFileSpace: async (p) => {
+        calls.uploadFileSpace.push(p)
+        return { ok: true }
+      },
+      bridgeReportProgress: async (p) => ({ ok: true, ...p }),
+      bridgeComplete: async (p) => {
+        calls.bridgeComplete.push(p)
+        return { ok: true, request_id: p.request_id, late: false }
+      },
+      bridgeFail: async (p) => ({ ok: true, ...p }),
+      bridgeAsk: async (p) => ({ ok: true, question_id: 'ask_1', conversation_key: p.conversation_key }),
+      bridgeNotify: async (p) => ({ ok: true, ...p }),
+      bridgeSendFile: async (p) => ({ ok: true, ...p })
+    }
+
+    const server = new TuituiMcpServer(deps)
+    const status = await server.start(0)
+    assert.equal(status.running, true)
+    assert.ok(status.port > 0)
+
+    try {
+      // 1. initialize
+      const initRes = await sendRawHttp({
+        port: status.port,
+        path: '/mcp',
+        body: { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }
+      })
+      assert.equal(initRes.status, 200)
+      assert.ok(initRes.headers['mcp-session-id'])
+      const initJson = initRes.json as { result: { protocolVersion: string; serverInfo: { name: string } } }
+      assert.equal(initJson.result.serverInfo.name, 'orca-tuitui-bot')
+
+      // 2. notifications/initialized -> 202 Accepted
+      const notifRes = await sendRawHttp({
+        port: status.port,
+        path: '/mcp',
+        body: { jsonrpc: '2.0', method: 'notifications/initialized' }
+      })
+      assert.equal(notifRes.status, 202)
+
+      // 3. tools/list -> all 13 tools
+      const listRes = await sendRawHttp({
+        port: status.port,
+        path: '/mcp',
+        body: { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }
+      })
+      assert.equal(listRes.status, 200)
+      const listJson = listRes.json as { result: { tools: Array<{ name: string }> } }
+      assert.equal(listJson.result.tools.length, 13)
+      assert.equal(listJson.result.tools.length, MCP_TOOLS.length)
+
+      // 4. tuitui_list_bindings
+      const bindRes = await sendRawHttp({
+        port: status.port,
+        path: '/mcp',
+        body: {
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: 'tuitui_list_bindings', arguments: {} }
+        }
+      })
+      assert.equal(bindRes.status, 200)
+      const bindJson = bindRes.json as { result: { isError?: boolean; content: Array<{ text: string }> } }
+      assert.equal(bindJson.result.isError, undefined)
+      const bindPayload = JSON.parse(bindJson.result.content[0].text) as { count: number }
+      assert.equal(bindPayload.count, 1)
+
+      // 5. tuitui_send_message: allowed target succeeds
+      const sendOk = await sendRawHttp({
+        port: status.port,
+        path: '/mcp',
+        body: {
+          jsonrpc: '2.0',
+          id: 4,
+          method: 'tools/call',
+          params: {
+            name: 'tuitui_send_message',
+            arguments: { targetType: 'account', targetId: 'alice', text: 'Hello Alice' }
+          }
+        }
+      })
+      const sendOkJson = sendOk.json as { result: { isError?: boolean } }
+      assert.equal(sendOkJson.result.isError, undefined)
+      assert.equal(calls.sendMessage.length, 1)
+
+      // 6. tuitui_send_message: denied target fails when mcpAllowAnyTarget=false
+      const sendDenied = await sendRawHttp({
+        port: status.port,
+        path: '/mcp',
+        body: {
+          jsonrpc: '2.0',
+          id: 5,
+          method: 'tools/call',
+          params: {
+            name: 'tuitui_send_message',
+            arguments: { targetType: 'account', targetId: 'stranger', text: 'Should be blocked' }
+          }
+        }
+      })
+      const sendDeniedJson = sendDenied.json as { result: { isError?: boolean; content: Array<{ text: string }> } }
+      assert.equal(sendDeniedJson.result.isError, true)
+      assert.equal(calls.sendMessage.length, 1)
+
+      // 7. tuitui_filespace_upload: rejects ~/.ssh/id_rsa
+      const uploadDenied = await sendRawHttp({
+        port: status.port,
+        path: '/mcp',
+        body: {
+          jsonrpc: '2.0',
+          id: 6,
+          method: 'tools/call',
+          params: {
+            name: 'tuitui_filespace_upload',
+            arguments: {
+              spaceType: 'group',
+              spaceId: 'grp_1',
+              cloudPath: '/stolen.key',
+              localPath: '~/.ssh/id_rsa'
+            }
+          }
+        }
+      })
+      const uploadDeniedJson = uploadDenied.json as { result: { isError?: boolean } }
+      assert.equal(uploadDeniedJson.result.isError, true)
+      assert.equal(calls.uploadFileSpace.length, 0)
+
+      // 7b. tuitui_filespace_list enforces allowlist (denied for unauthorized group, allowed for team_allowed)
+      const listDenied = await sendRawHttp({
+        port: status.port,
+        path: '/mcp',
+        body: {
+          jsonrpc: '2.0',
+          id: 61,
+          method: 'tools/call',
+          params: {
+            name: 'tuitui_filespace_list',
+            arguments: { spaceType: 'group', spaceId: 'grp_stranger' }
+          }
+        }
+      })
+      assert.equal((listDenied.json as { result: { isError?: boolean } }).result.isError, true)
+
+      const listTeamOk = await sendRawHttp({
+        port: status.port,
+        path: '/mcp',
+        body: {
+          jsonrpc: '2.0',
+          id: 62,
+          method: 'tools/call',
+          params: {
+            name: 'tuitui_filespace_list',
+            arguments: { spaceType: 'team', spaceId: 'team_allowed' }
+          }
+        }
+      })
+      assert.equal((listTeamOk.json as { result: { isError?: boolean } }).result.isError, undefined)
+
+      // 7c. syncSettings updates live status without restarting the server
+      assert.equal(server.getStatus().allowAnyTarget, false)
+      server.syncSettings({ enableMcpServer: true, mcpAllowAnyTarget: true })
+      assert.equal(server.getStatus().allowAnyTarget, true)
+      server.syncSettings({ enableMcpServer: true, mcpAllowAnyTarget: false })
+
+      // 8. tuitui_bridge_complete
+      const bridgeRes = await sendRawHttp({
+        port: status.port,
+        path: '/mcp',
+        body: {
+          jsonrpc: '2.0',
+          id: 7,
+          method: 'tools/call',
+          params: {
+            name: 'tuitui_bridge_complete',
+            arguments: { request_id: 'req_123', answer: 'All checks passed!' }
+          }
+        }
+      })
+      const bridgeJson = bridgeRes.json as { result: { isError?: boolean } }
+      assert.equal(bridgeJson.result.isError, undefined)
+      assert.equal(calls.bridgeComplete.length, 1)
+      assert.deepEqual(calls.bridgeComplete[0], {
+        request_id: 'req_123',
+        answer: 'All checks passed!'
+      })
+
+      // 9. Anti-DNS-rebinding: reject non-localhost Host and Origin headers with 403
+      const badHost = await sendRawHttp({
+        port: status.port,
+        path: '/mcp',
+        headers: { Host: 'evil.attacker.com:19471' },
+        body: { jsonrpc: '2.0', id: 8, method: 'ping' }
+      })
+      assert.equal(badHost.status, 403)
+
+      const badOrigin = await sendRawHttp({
+        port: status.port,
+        path: '/mcp',
+        headers: { Origin: 'https://evil.attacker.com' },
+        body: { jsonrpc: '2.0', id: 9, method: 'ping' }
+      })
+      assert.equal(badOrigin.status, 403)
+
+      // Valid localhost Origin succeeds
+      const goodOrigin = await sendRawHttp({
+        port: status.port,
+        path: '/mcp',
+        headers: { Origin: 'http://localhost:3000' },
+        body: { jsonrpc: '2.0', id: 10, method: 'ping' }
+      })
+      assert.equal(goodOrigin.status, 200)
+    } finally {
+      await server.stop()
+      assert.equal(server.getStatus().running, false)
+    }
+  })
+})

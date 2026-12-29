@@ -1,0 +1,1546 @@
+import { randomUUID } from 'node:crypto'
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import type { AddressInfo, Socket } from 'node:net'
+import type { ConversationBinding, McpServerStatus, PluginSettings } from '../shared/types.js'
+
+export const DEFAULT_MCP_PORT = 19471
+export const MCP_PROTOCOL_VERSION = '2025-03-26'
+export const MCP_SERVER_NAME = 'orca-tuitui-bot'
+export const MCP_SERVER_VERSION = '0.1.0'
+
+const LOOPBACK_HOST = '127.0.0.1'
+const MAX_BODY_BYTES = 2 * 1024 * 1024 // 2 MiB
+const STOP_TIMEOUT_MS = 1200
+
+const ALLOWED_HOST_PATTERN = /^(127\.0\.0\.1|localhost)(:\d+)?$/i
+const ALLOWED_ORIGIN_PATTERN = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/.*)?$/i
+
+const JSON_RPC_PARSE_ERROR = -32700
+const JSON_RPC_INVALID_REQUEST = -32600
+const JSON_RPC_METHOD_NOT_FOUND = -32601
+const JSON_RPC_INVALID_PARAMS = -32602
+const JSON_RPC_INTERNAL_ERROR = -32603
+
+export interface McpToolDefinition {
+  name: string
+  description: string
+  inputSchema: Record<string, unknown>
+}
+
+export interface McpToolCallResult {
+  content: Array<{ type: 'text'; text: string }>
+  isError?: boolean
+}
+
+export interface McpServerRuntimeStatus extends McpServerStatus {
+  toolCount: number
+  error?: string
+}
+
+export interface McpServerDeps {
+  isConnected(): boolean
+  getSettings(): Promise<PluginSettings>
+  listBindings(): Promise<ConversationBinding[]>
+  isTargetAllowed(
+    kind: 'account' | 'group' | 'channel' | 'team',
+    targetId: string,
+    teamId?: string
+  ): Promise<boolean>
+  isSensitivePath(filePath: string): boolean
+  onAudit(
+    summary: string,
+    detail?: string,
+    level?: 'info' | 'warn' | 'error'
+  ): Promise<void>
+
+  // General Tuitui operations
+  sendMessage(params: {
+    targetType: 'account' | 'group'
+    targetId: string
+    text: string
+    title?: string
+  }): Promise<unknown>
+  getChatHistory(params: {
+    targetType: 'account' | 'group'
+    targetId: string
+    limit?: number
+  }): Promise<unknown>
+  sendTeamsPost(params: {
+    teamId: string
+    channelId: string
+    text: string
+    parentId?: string
+    tag?: string
+  }): Promise<unknown>
+  getTeamsPostChain(params: {
+    teamId: string
+    channelId: string
+    postId: string
+  }): Promise<unknown>
+  listFileSpace(params: {
+    spaceType: 'group' | 'team' | 'channel'
+    spaceId: string
+  }): Promise<unknown>
+  uploadFileSpace(params: {
+    spaceType: 'group' | 'team' | 'channel'
+    spaceId: string
+    cloudPath: string
+    localPath: string
+  }): Promise<unknown>
+
+  // Orca Bot Bridge operations (opaque request_id / conversation_key)
+  bridgeReportProgress(params: {
+    request_id: string
+    text: string
+    stage?: string
+  }): Promise<unknown>
+  bridgeComplete(params: {
+    request_id: string
+    answer: string
+  }): Promise<unknown>
+  bridgeFail(params: {
+    request_id: string
+    error: string
+  }): Promise<unknown>
+  bridgeAsk(params: {
+    conversation_key: string
+    question: string
+    options: Array<{ label: string; detail?: string }>
+  }): Promise<unknown>
+  bridgeNotify(params: {
+    conversation_key: string
+    text: string
+  }): Promise<unknown>
+  bridgeSendFile(params: {
+    conversation_key: string
+    file_path: string
+    caption?: string
+  }): Promise<unknown>
+}
+
+export const MCP_TOOLS: readonly McpToolDefinition[] = [
+  // General Tuitui Tools (7)
+  {
+    name: 'tuitui_list_bindings',
+    description:
+      'List all configured Tuitui conversation bindings (direct chats, groups, and Teams channels) and current connection state.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'tuitui_send_message',
+    description:
+      'Send a text or Markdown message to a Tuitui direct account or group chat. Restricted to allowed or bound targets unless mcpAllowAnyTarget is enabled.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        targetType: {
+          type: 'string',
+          enum: ['account', 'group'],
+          description: 'Recipient type: direct account or group.'
+        },
+        targetId: {
+          type: 'string',
+          minLength: 1,
+          description: 'Target Tuitui account ID or group ID.'
+        },
+        text: {
+          type: 'string',
+          minLength: 1,
+          description: 'Message content (supports Markdown).'
+        },
+        title: {
+          type: 'string',
+          description: 'Optional message or card title.'
+        }
+      },
+      required: ['targetType', 'targetId', 'text'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'tuitui_get_chat_history',
+    description:
+      'Retrieve recent chat history for a Tuitui direct account or group chat. Restricted to allowed or bound targets unless mcpAllowAnyTarget is enabled.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        targetType: {
+          type: 'string',
+          enum: ['account', 'group'],
+          description: 'Conversation type: direct account or group.'
+        },
+        targetId: {
+          type: 'string',
+          minLength: 1,
+          description: 'Target Tuitui account ID or group ID.'
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 100,
+          description: 'Maximum number of recent messages to fetch.'
+        }
+      },
+      required: ['targetType', 'targetId'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'tuitui_send_teams_post',
+    description:
+      'Create a new post or reply to an existing post thread in a Tuitui Teams channel. Restricted to allowed or bound channels unless mcpAllowAnyTarget is enabled.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        teamId: {
+          type: 'string',
+          minLength: 1,
+          description: 'Tuitui Teams team ID.'
+        },
+        channelId: {
+          type: 'string',
+          minLength: 1,
+          description: 'Tuitui Teams channel ID.'
+        },
+        text: {
+          type: 'string',
+          minLength: 1,
+          description: 'Post or reply body text.'
+        },
+        parentId: {
+          type: 'string',
+          description: 'Optional parent post ID when replying to an existing thread.'
+        },
+        tag: {
+          type: 'string',
+          description: 'Optional tag for the Teams post.'
+        }
+      },
+      required: ['teamId', 'channelId', 'text'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'tuitui_get_teams_post_chain',
+    description:
+      'Fetch a Tuitui Teams post and its reply thread chain. Restricted to allowed or bound channels unless mcpAllowAnyTarget is enabled.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        teamId: {
+          type: 'string',
+          minLength: 1,
+          description: 'Tuitui Teams team ID.'
+        },
+        channelId: {
+          type: 'string',
+          minLength: 1,
+          description: 'Tuitui Teams channel ID.'
+        },
+        postId: {
+          type: 'string',
+          minLength: 1,
+          description: 'Root post ID of the thread to fetch.'
+        }
+      },
+      required: ['teamId', 'channelId', 'postId'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'tuitui_filespace_list',
+    description: 'List files in a Tuitui group, team, or channel file space.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        spaceType: {
+          type: 'string',
+          enum: ['group', 'team', 'channel'],
+          description: 'File space owner type.'
+        },
+        spaceId: {
+          type: 'string',
+          minLength: 1,
+          description: 'Group, team, or channel ID.'
+        }
+      },
+      required: ['spaceType', 'spaceId'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'tuitui_filespace_upload',
+    description:
+      'Upload a local file to a Tuitui group, team, or channel file space. Sensitive paths are always blocked, and target access is checked unless mcpAllowAnyTarget is enabled.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        spaceType: {
+          type: 'string',
+          enum: ['group', 'team', 'channel'],
+          description: 'File space owner type.'
+        },
+        spaceId: {
+          type: 'string',
+          minLength: 1,
+          description: 'Group, team, or channel ID.'
+        },
+        cloudPath: {
+          type: 'string',
+          minLength: 1,
+          description: 'Destination path inside the Tuitui file space.'
+        },
+        localPath: {
+          type: 'string',
+          minLength: 1,
+          description: 'Local file path on disk to upload.'
+        }
+      },
+      required: ['spaceType', 'spaceId', 'cloudPath', 'localPath'],
+      additionalProperties: false
+    }
+  },
+
+  // Orca Bot Bridge Tools (6)
+  {
+    name: 'tuitui_bridge_report_progress',
+    description:
+      'Push an intermediate status or progress update to Tuitui for an active Orca Bot bridge request.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        request_id: {
+          type: 'string',
+          minLength: 1,
+          description: 'Opaque request_id from the inbound Orca Bot webhook payload.'
+        },
+        text: {
+          type: 'string',
+          minLength: 1,
+          description: 'Human-readable progress message.'
+        },
+        stage: {
+          type: 'string',
+          description: 'Optional short stage label (e.g. planning, running, verifying).'
+        }
+      },
+      required: ['request_id', 'text'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'tuitui_bridge_complete',
+    description:
+      'Complete an active Orca Bot bridge request by delivering the final Markdown answer to Tuitui and marking the request done.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        request_id: {
+          type: 'string',
+          minLength: 1,
+          description: 'Opaque request_id from the inbound Orca Bot webhook payload.'
+        },
+        answer: {
+          type: 'string',
+          minLength: 1,
+          description: 'Final response text to deliver to the Tuitui conversation.'
+        }
+      },
+      required: ['request_id', 'answer'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'tuitui_bridge_fail',
+    description:
+      'Report a failure for an active Orca Bot bridge request and clear its pending state.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        request_id: {
+          type: 'string',
+          minLength: 1,
+          description: 'Opaque request_id from the inbound Orca Bot webhook payload.'
+        },
+        error: {
+          type: 'string',
+          minLength: 1,
+          description: 'Clean, redacted error summary to deliver to the user.'
+        }
+      },
+      required: ['request_id', 'error'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'tuitui_bridge_ask',
+    description:
+      'Send an interactive decision card to the mapped Tuitui conversation using its opaque conversation_key.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        conversation_key: {
+          type: 'string',
+          minLength: 1,
+          description: 'Opaque conversation_key from the inbound Orca Bot webhook payload.'
+        },
+        question: {
+          type: 'string',
+          minLength: 1,
+          description: 'Question prompt displayed on the interactive decision card.'
+        },
+        options: {
+          type: 'array',
+          minItems: 1,
+          description: 'Selectable choices shown on the decision card.',
+          items: {
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  label: { type: 'string', minLength: 1 },
+                  detail: { type: 'string' }
+                },
+                required: ['label'],
+                additionalProperties: false
+              },
+              {
+                type: 'string',
+                minLength: 1
+              }
+            ]
+          }
+        }
+      },
+      required: ['conversation_key', 'question', 'options'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'tuitui_bridge_notify',
+    description:
+      'Send an asynchronous follow-up notification to the mapped Tuitui conversation using its opaque conversation_key.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        conversation_key: {
+          type: 'string',
+          minLength: 1,
+          description: 'Opaque conversation_key from the inbound Orca Bot webhook payload.'
+        },
+        text: {
+          type: 'string',
+          minLength: 1,
+          description: 'Notification text to send.'
+        }
+      },
+      required: ['conversation_key', 'text'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'tuitui_bridge_send_file',
+    description:
+      'Upload and send a local file to the mapped Tuitui conversation using its opaque conversation_key. Sensitive paths are always blocked.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        conversation_key: {
+          type: 'string',
+          minLength: 1,
+          description: 'Opaque conversation_key from the inbound Orca Bot webhook payload.'
+        },
+        file_path: {
+          type: 'string',
+          minLength: 1,
+          description: 'Local file path on disk to upload and send.'
+        },
+        caption: {
+          type: 'string',
+          description: 'Optional caption sent alongside the file.'
+        }
+      },
+      required: ['conversation_key', 'file_path'],
+      additionalProperties: false
+    }
+  }
+] as const
+
+const TOOL_NAMES = new Set<string>(MCP_TOOLS.map((tool) => tool.name))
+
+type JsonRpcId = string | number | null
+
+interface JsonRpcSuccessResponse {
+  jsonrpc: '2.0'
+  id: JsonRpcId
+  result: unknown
+}
+
+interface JsonRpcErrorResponse {
+  jsonrpc: '2.0'
+  id: JsonRpcId
+  error: {
+    code: number
+    message: string
+    data?: unknown
+  }
+}
+
+type JsonRpcResponse = JsonRpcSuccessResponse | JsonRpcErrorResponse
+
+class PayloadTooLargeError extends Error {
+  constructor() {
+    super(`Request body exceeds maximum size of ${MAX_BODY_BYTES} bytes`)
+    this.name = 'PayloadTooLargeError'
+  }
+}
+
+class ToolArgumentError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'ToolArgumentError'
+  }
+}
+
+class ToolAccessError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'ToolAccessError'
+  }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function safeJsonStringify(value: unknown): string {
+  try {
+    return JSON.stringify(value)
+  } catch {
+    return JSON.stringify({ ok: true, value: String(value) })
+  }
+}
+
+function formatErrorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message || err.name
+  return String(err)
+}
+
+function makeRpcError(
+  id: JsonRpcId,
+  code: number,
+  message: string,
+  data?: unknown
+): JsonRpcErrorResponse {
+  return {
+    jsonrpc: '2.0',
+    id,
+    error: data === undefined ? { code, message } : { code, message, data }
+  }
+}
+
+function makeRpcResult(id: JsonRpcId, result: unknown): JsonRpcSuccessResponse {
+  return {
+    jsonrpc: '2.0',
+    id,
+    result
+  }
+}
+
+function requireNonEmptyString(args: Record<string, unknown>, field: string): string {
+  const value = args[field]
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new ToolArgumentError(`Parameter "${field}" must be a non-empty string`)
+  }
+  return value.trim()
+}
+
+function optionalString(args: Record<string, unknown>, field: string): string | undefined {
+  const value = args[field]
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'string') {
+    throw new ToolArgumentError(`Parameter "${field}" must be a string`)
+  }
+  return value
+}
+
+function requireEnum<T extends string>(
+  args: Record<string, unknown>,
+  field: string,
+  allowed: readonly T[]
+): T {
+  const value = args[field]
+  if (typeof value !== 'string' || !allowed.includes(value as T)) {
+    throw new ToolArgumentError(
+      `Parameter "${field}" must be one of: ${allowed.join(', ')}`
+    )
+  }
+  return value as T
+}
+
+function optionalPositiveInt(
+  args: Record<string, unknown>,
+  field: string,
+  min = 1,
+  max = 100
+): number | undefined {
+  const value = args[field]
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
+    throw new ToolArgumentError(
+      `Parameter "${field}" must be an integer between ${min} and ${max}`
+    )
+  }
+  return value
+}
+
+function parseBridgeAskOptions(
+  args: Record<string, unknown>
+): Array<{ label: string; detail?: string }> {
+  const raw = args['options']
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new ToolArgumentError('Parameter "options" must be a non-empty array')
+  }
+
+  const parsed: Array<{ label: string; detail?: string }> = []
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i]
+    if (typeof item === 'string') {
+      const label = item.trim()
+      if (label.length === 0) {
+        throw new ToolArgumentError(`options[${i}] must be a non-empty string`)
+      }
+      parsed.push({ label })
+      continue
+    }
+    if (isPlainObject(item)) {
+      const labelRaw = item['label']
+      if (typeof labelRaw !== 'string' || labelRaw.trim().length === 0) {
+        throw new ToolArgumentError(`options[${i}].label must be a non-empty string`)
+      }
+      const detailRaw = item['detail']
+      if (detailRaw !== undefined && detailRaw !== null && typeof detailRaw !== 'string') {
+        throw new ToolArgumentError(`options[${i}].detail must be a string`)
+      }
+      parsed.push(
+        typeof detailRaw === 'string' && detailRaw.length > 0
+          ? { label: labelRaw.trim(), detail: detailRaw }
+          : { label: labelRaw.trim() }
+      )
+      continue
+    }
+    throw new ToolArgumentError(
+      `options[${i}] must be a string or an object with a "label" string`
+    )
+  }
+  return parsed
+}
+
+function readRequestBody(req: IncomingMessage, maxBytes: number): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let totalBytes = 0
+    let settled = false
+
+    const fail = (err: Error): void => {
+      if (settled) return
+      settled = true
+      reject(err)
+    }
+
+    req.on('data', (chunk: Buffer | string) => {
+      if (settled) return
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
+      totalBytes += buf.length
+      if (totalBytes > maxBytes) {
+        req.pause()
+        fail(new PayloadTooLargeError())
+        return
+      }
+      chunks.push(buf)
+    })
+
+    req.on('end', () => {
+      if (settled) return
+      settled = true
+      resolve(Buffer.concat(chunks, totalBytes).toString('utf8'))
+    })
+
+    req.on('error', (err: Error) => {
+      fail(err)
+    })
+
+    req.on('aborted', () => {
+      fail(new Error('Request aborted by client'))
+    })
+  })
+}
+
+export class TuituiMcpServer {
+  private readonly deps: McpServerDeps
+  private server: Server | null = null
+  private readonly sockets = new Set<Socket>()
+
+  private enabled = true
+  private running = false
+  private port = DEFAULT_MCP_PORT
+  private url = `http://${LOOPBACK_HOST}:${DEFAULT_MCP_PORT}/mcp`
+  private allowAnyTarget = false
+  private startedAt: number | undefined
+  private lastError: string | undefined
+
+  constructor(deps: McpServerDeps) {
+    this.deps = deps
+  }
+
+  public getStatus(): McpServerRuntimeStatus {
+    return {
+      enabled: this.enabled,
+      running: this.running,
+      url: this.url,
+      port: this.port,
+      allowAnyTarget: this.allowAnyTarget,
+      toolCount: MCP_TOOLS.length,
+      ...(this.startedAt !== undefined ? { startedAt: this.startedAt } : {}),
+      ...(this.lastError !== undefined
+        ? { lastError: this.lastError, error: this.lastError }
+        : {})
+    }
+  }
+
+  public syncSettings(settings: Pick<PluginSettings, 'enableMcpServer' | 'mcpAllowAnyTarget'>): void {
+    this.enabled = settings.enableMcpServer
+    this.allowAnyTarget = settings.mcpAllowAnyTarget
+  }
+
+  public async start(port: number = DEFAULT_MCP_PORT): Promise<McpServerRuntimeStatus> {
+    if (!Number.isInteger(port) || port < 0 || port > 65535) {
+      this.running = false
+      this.lastError = `Invalid MCP server port: ${String(port)}`
+      await this.safeAudit('MCP server start failed', this.lastError, 'error')
+      return this.getStatus()
+    }
+
+    await this.refreshSettingsCache()
+
+    if (this.server && this.running) {
+      if (port !== 0 && port === this.port) {
+        return this.getStatus()
+      }
+      await this.stop()
+    }
+
+    this.port = port
+    this.url = `http://${LOOPBACK_HOST}:${port}/mcp`
+    this.lastError = undefined
+
+    const server = createServer((req, res) => {
+      void this.handleHttpRequest(req, res)
+    })
+
+    server.on('connection', (socket: Socket) => {
+      this.sockets.add(socket)
+      socket.on('close', () => {
+        this.sockets.delete(socket)
+      })
+    })
+
+    return new Promise<McpServerRuntimeStatus>((resolve) => {
+      let settled = false
+
+      const onStartupError = (err: NodeJS.ErrnoException): void => {
+        if (settled) return
+        settled = true
+        server.removeListener('listening', onListening)
+        this.server = null
+        this.running = false
+        this.startedAt = undefined
+        this.lastError =
+          err.code === 'EADDRINUSE'
+            ? `Port ${port} is already in use on ${LOOPBACK_HOST} (EADDRINUSE)`
+            : `Failed to start MCP server on ${LOOPBACK_HOST}:${port}: ${formatErrorMessage(err)}`
+
+        void this.safeAudit('MCP server failed to start', this.lastError, 'error')
+        try {
+          server.close()
+        } catch {
+          // Ignore close errors on an unstarted server
+        }
+        resolve(this.getStatus())
+      }
+
+      const onListening = (): void => {
+        if (settled) return
+        settled = true
+        server.removeListener('error', onStartupError)
+
+        const addr = server.address() as AddressInfo | string | null
+        const boundPort =
+          addr && typeof addr === 'object' && typeof addr.port === 'number'
+            ? addr.port
+            : port
+
+        this.server = server
+        this.port = boundPort
+        this.url = `http://${LOOPBACK_HOST}:${boundPort}/mcp`
+        this.running = true
+        this.startedAt = Date.now()
+        this.lastError = undefined
+
+        server.on('error', (err: Error) => {
+          this.lastError = formatErrorMessage(err)
+          void this.safeAudit('MCP server runtime error', this.lastError, 'error')
+        })
+
+        server.on('close', () => {
+          if (this.server === server) {
+            this.server = null
+            this.running = false
+            this.startedAt = undefined
+          }
+        })
+
+        void this.safeAudit('MCP server started', this.url, 'info')
+        resolve(this.getStatus())
+      }
+
+      server.once('error', onStartupError)
+      server.once('listening', onListening)
+      server.listen(port, LOOPBACK_HOST)
+    })
+  }
+
+  public async stop(): Promise<void> {
+    const server = this.server
+    this.server = null
+    this.running = false
+    this.startedAt = undefined
+
+    if (!server) {
+      return
+    }
+
+    await new Promise<void>((resolve) => {
+      let finished = false
+      const done = (): void => {
+        if (finished) return
+        finished = true
+        clearTimeout(timer)
+        resolve()
+      }
+
+      const timer = setTimeout(() => {
+        if (typeof server.closeAllConnections === 'function') {
+          server.closeAllConnections()
+        }
+        for (const socket of this.sockets) {
+          socket.destroy()
+        }
+        this.sockets.clear()
+        done()
+      }, STOP_TIMEOUT_MS)
+      timer.unref()
+
+      server.close(() => {
+        done()
+      })
+
+      if (typeof server.closeIdleConnections === 'function') {
+        server.closeIdleConnections()
+      }
+      for (const socket of this.sockets) {
+        socket.end()
+      }
+    })
+
+    await this.safeAudit('MCP server stopped', this.url, 'info')
+  }
+
+  private async refreshSettingsCache(): Promise<PluginSettings | null> {
+    try {
+      const settings = await this.deps.getSettings()
+      this.enabled = settings.enableMcpServer
+      this.allowAnyTarget = settings.mcpAllowAnyTarget
+      return settings
+    } catch {
+      return null
+    }
+  }
+
+  private async safeAudit(
+    summary: string,
+    detail?: string,
+    level: 'info' | 'warn' | 'error' = 'info'
+  ): Promise<void> {
+    try {
+      await this.deps.onAudit(summary, detail, level)
+    } catch {
+      // Audit logging must never disrupt MCP transport or lifecycle
+    }
+  }
+
+  private writeJson(
+    res: ServerResponse,
+    statusCode: number,
+    payload: unknown,
+    extraHeaders?: Record<string, string>
+  ): void {
+    const body = safeJsonStringify(payload)
+    const headers: Record<string, string | number> = {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': Buffer.byteLength(body, 'utf8'),
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      ...extraHeaders
+    }
+    res.writeHead(statusCode, headers)
+    res.end(body)
+  }
+
+  private writeEmpty(
+    res: ServerResponse,
+    statusCode: number,
+    extraHeaders?: Record<string, string>
+  ): void {
+    const headers: Record<string, string | number> = {
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      ...extraHeaders
+    }
+    res.writeHead(statusCode, headers)
+    res.end()
+  }
+
+  private validateSecurityHeaders(req: IncomingMessage): string | null {
+    const host = req.headers.host
+    if (typeof host !== 'string' || !ALLOWED_HOST_PATTERN.test(host.trim())) {
+      return `Forbidden: invalid Host header (${String(host ?? 'missing')})`
+    }
+
+    const origin = req.headers.origin
+    if (origin !== undefined) {
+      if (typeof origin !== 'string' || !ALLOWED_ORIGIN_PATTERN.test(origin.trim())) {
+        return `Forbidden: invalid Origin header (${String(origin)})`
+      }
+    }
+
+    return null
+  }
+
+  private async handleHttpRequest(
+    req: IncomingMessage,
+    res: ServerResponse
+  ): Promise<void> {
+    try {
+      const securityError = this.validateSecurityHeaders(req)
+      if (securityError) {
+        await this.safeAudit('MCP request blocked by security guard', securityError, 'warn')
+        this.writeJson(res, 403, { error: securityError })
+        return
+      }
+
+      let pathname = '/'
+      try {
+        pathname = new URL(req.url ?? '/', `http://${LOOPBACK_HOST}`).pathname
+      } catch {
+        this.writeJson(res, 400, { error: 'Bad Request: malformed URL' })
+        return
+      }
+
+      const method = (req.method ?? 'GET').toUpperCase()
+
+      if (pathname === '/health') {
+        if (method !== 'GET') {
+          this.writeJson(res, 405, { error: 'Method Not Allowed' }, { Allow: 'GET' })
+          return
+        }
+        this.writeJson(res, 200, {
+          ok: true,
+          connected: this.deps.isConnected(),
+          port: this.port,
+          url: this.url,
+          toolCount: MCP_TOOLS.length,
+          tools: MCP_TOOLS.map((t) => t.name)
+        })
+        return
+      }
+
+      if (pathname !== '/mcp') {
+        this.writeJson(res, 404, { error: 'Not Found' })
+        return
+      }
+
+      if (method !== 'POST') {
+        this.writeJson(res, 405, { error: 'Method Not Allowed' }, { Allow: 'POST' })
+        return
+      }
+
+      let rawBody: string
+      try {
+        rawBody = await readRequestBody(req, MAX_BODY_BYTES)
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          this.writeJson(res, 413, { error: err.message }, { Connection: 'close' })
+          return
+        }
+        this.writeJson(res, 400, { error: `Failed to read request body: ${formatErrorMessage(err)}` })
+        return
+      }
+
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(rawBody)
+      } catch {
+        this.writeJson(
+          res,
+          400,
+          makeRpcError(null, JSON_RPC_PARSE_ERROR, 'Parse error: invalid JSON')
+        )
+        return
+      }
+
+      const incomingSessionId =
+        typeof req.headers['mcp-session-id'] === 'string' &&
+        req.headers['mcp-session-id'].trim().length > 0
+          ? req.headers['mcp-session-id'].trim()
+          : undefined
+
+      if (Array.isArray(parsed)) {
+        if (parsed.length === 0) {
+          this.writeJson(
+            res,
+            400,
+            makeRpcError(null, JSON_RPC_INVALID_REQUEST, 'Invalid Request: empty batch')
+          )
+          return
+        }
+
+        const responses: JsonRpcResponse[] = []
+        let assignedSessionId: string | undefined = incomingSessionId
+
+        for (const entry of parsed) {
+          const outcome = await this.dispatchJsonRpcEntry(entry)
+          if (outcome.sessionId) {
+            assignedSessionId = outcome.sessionId
+          }
+          if (outcome.response !== null) {
+            responses.push(outcome.response)
+          }
+        }
+
+        const headers = assignedSessionId
+          ? { 'Mcp-Session-Id': assignedSessionId }
+          : undefined
+
+        if (responses.length === 0) {
+          this.writeEmpty(res, 202, headers)
+          return
+        }
+        this.writeJson(res, 200, responses, headers)
+        return
+      }
+
+      const outcome = await this.dispatchJsonRpcEntry(parsed)
+      const sessionId = outcome.sessionId ?? incomingSessionId
+      const headers = sessionId ? { 'Mcp-Session-Id': sessionId } : undefined
+
+      if (outcome.response === null) {
+        this.writeEmpty(res, 202, headers)
+        return
+      }
+
+      this.writeJson(res, 200, outcome.response, headers)
+    } catch (err) {
+      const msg = formatErrorMessage(err)
+      await this.safeAudit('MCP internal HTTP error', msg, 'error')
+      if (!res.headersSent) {
+        this.writeJson(
+          res,
+          500,
+          makeRpcError(null, JSON_RPC_INTERNAL_ERROR, `Internal error: ${msg}`)
+        )
+      }
+    }
+  }
+
+  private async dispatchJsonRpcEntry(
+    entry: unknown
+  ): Promise<{ response: JsonRpcResponse | null; sessionId?: string }> {
+    if (!isPlainObject(entry)) {
+      return {
+        response: makeRpcError(
+          null,
+          JSON_RPC_INVALID_REQUEST,
+          'Invalid Request: expected JSON-RPC 2.0 object'
+        )
+      }
+    }
+
+    const hasId = Object.prototype.hasOwnProperty.call(entry, 'id')
+    const rawId = entry['id']
+    const id: JsonRpcId =
+      typeof rawId === 'string' || typeof rawId === 'number' || rawId === null
+        ? rawId
+        : null
+
+    if (hasId && typeof rawId !== 'string' && typeof rawId !== 'number' && rawId !== null) {
+      return {
+        response: makeRpcError(
+          null,
+          JSON_RPC_INVALID_REQUEST,
+          'Invalid Request: "id" must be a string, number, or null'
+        )
+      }
+    }
+
+    if (entry['jsonrpc'] !== '2.0' || typeof entry['method'] !== 'string') {
+      return {
+        response: makeRpcError(
+          id,
+          JSON_RPC_INVALID_REQUEST,
+          'Invalid Request: "jsonrpc" must be "2.0" and "method" must be a string'
+        )
+      }
+    }
+
+    const method = entry['method']
+    const params = entry['params']
+
+    // Notifications (no response expected -> 202 Accepted)
+    if (method === 'notifications/initialized') {
+      return { response: null }
+    }
+    if (!hasId && method.startsWith('notifications/')) {
+      return { response: null }
+    }
+
+    try {
+      switch (method) {
+        case 'initialize': {
+          const sessionId = randomUUID()
+          return {
+            sessionId,
+            response: makeRpcResult(id, {
+              protocolVersion: MCP_PROTOCOL_VERSION,
+              capabilities: { tools: {} },
+              serverInfo: {
+                name: MCP_SERVER_NAME,
+                version: MCP_SERVER_VERSION
+              }
+            })
+          }
+        }
+
+        case 'ping': {
+          return { response: makeRpcResult(id, {}) }
+        }
+
+        case 'tools/list': {
+          return { response: makeRpcResult(id, { tools: MCP_TOOLS }) }
+        }
+
+        case 'tools/call': {
+          if (!isPlainObject(params)) {
+            return {
+              response: makeRpcError(
+                id,
+                JSON_RPC_INVALID_PARAMS,
+                'Invalid params: expected an object for tools/call'
+              )
+            }
+          }
+
+          const toolName = params['name']
+          if (typeof toolName !== 'string' || toolName.trim().length === 0) {
+            return {
+              response: makeRpcError(
+                id,
+                JSON_RPC_INVALID_PARAMS,
+                'Invalid params: "name" must be a non-empty string'
+              )
+            }
+          }
+
+          if (!TOOL_NAMES.has(toolName)) {
+            return {
+              response: makeRpcError(
+                id,
+                JSON_RPC_INVALID_PARAMS,
+                `Unknown tool: ${toolName}`
+              )
+            }
+          }
+
+          const rawArgs = params['arguments']
+          if (rawArgs !== undefined && rawArgs !== null && !isPlainObject(rawArgs)) {
+            return {
+              response: makeRpcError(
+                id,
+                JSON_RPC_INVALID_PARAMS,
+                'Invalid params: "arguments" must be an object'
+              )
+            }
+          }
+
+          const callResult = await this.executeTool(
+            toolName,
+            (rawArgs ?? {}) as Record<string, unknown>
+          )
+          return { response: makeRpcResult(id, callResult) }
+        }
+
+        default: {
+          if (!hasId) {
+            return { response: null }
+          }
+          return {
+            response: makeRpcError(
+              id,
+              JSON_RPC_METHOD_NOT_FOUND,
+              `Method not found: ${method}`
+            )
+          }
+        }
+      }
+    } catch (err) {
+      return {
+        response: makeRpcError(
+          id,
+          JSON_RPC_INTERNAL_ERROR,
+          `Internal error: ${formatErrorMessage(err)}`
+        )
+      }
+    }
+  }
+
+  private async ensureTargetAllowed(
+    kind: 'account' | 'group' | 'channel' | 'team',
+    targetId: string,
+    teamId?: string
+  ): Promise<void> {
+    const settings = await this.deps.getSettings()
+    this.enabled = settings.enableMcpServer
+    this.allowAnyTarget = settings.mcpAllowAnyTarget
+
+    if (settings.mcpAllowAnyTarget === true) {
+      return
+    }
+
+    const allowed = await this.deps.isTargetAllowed(kind, targetId, teamId)
+    if (!allowed) {
+      const targetDesc = teamId ? `${kind}:${teamId}:${targetId}` : `${kind}:${targetId}`
+      throw new ToolAccessError(
+        `Target "${targetDesc}" is not in the allowlist or bound conversations (enable mcpAllowAnyTarget to override)`
+      )
+    }
+  }
+
+  private ensureSafeFilePath(filePath: string): void {
+    if (this.deps.isSensitivePath(filePath)) {
+      throw new ToolAccessError(
+        `Access denied: "${filePath}" is blocked as a sensitive path`
+      )
+    }
+  }
+
+  private ensureConnected(): void {
+    if (!this.deps.isConnected()) {
+      throw new Error('Tuitui bot is not connected')
+    }
+  }
+
+  private async executeTool(
+    toolName: string,
+    args: Record<string, unknown>
+  ): Promise<McpToolCallResult> {
+    try {
+      const result = await this.invokeToolHandler(toolName, args)
+      return {
+        content: [{ type: 'text', text: safeJsonStringify(result ?? { ok: true }) }]
+      }
+    } catch (err) {
+      const message = formatErrorMessage(err)
+      const level =
+        err instanceof ToolAccessError || err instanceof ToolArgumentError
+          ? 'warn'
+          : 'error'
+      await this.safeAudit(`MCP tool failed: ${toolName}`, message, level)
+      return {
+        content: [{ type: 'text', text: safeJsonStringify({ ok: false, error: message }) }],
+        isError: true
+      }
+    }
+  }
+
+  private async invokeToolHandler(
+    toolName: string,
+    args: Record<string, unknown>
+  ): Promise<unknown> {
+    switch (toolName) {
+      case 'tuitui_list_bindings': {
+        const bindings = await this.deps.listBindings()
+        await this.safeAudit(
+          'MCP tool: tuitui_list_bindings',
+          `count=${bindings.length}`,
+          'info'
+        )
+        return {
+          connected: this.deps.isConnected(),
+          count: bindings.length,
+          bindings
+        }
+      }
+
+      case 'tuitui_send_message': {
+        const targetType = requireEnum(args, 'targetType', ['account', 'group'] as const)
+        const targetId = requireNonEmptyString(args, 'targetId')
+        const text = requireNonEmptyString(args, 'text')
+        const title = optionalString(args, 'title')
+
+        await this.ensureTargetAllowed(targetType, targetId)
+        this.ensureConnected()
+
+        const result = await this.deps.sendMessage({
+          targetType,
+          targetId,
+          text,
+          ...(title !== undefined ? { title } : {})
+        })
+        await this.safeAudit(
+          'MCP tool: tuitui_send_message',
+          `${targetType}:${targetId}`,
+          'info'
+        )
+        return result
+      }
+
+      case 'tuitui_get_chat_history': {
+        const targetType = requireEnum(args, 'targetType', ['account', 'group'] as const)
+        const targetId = requireNonEmptyString(args, 'targetId')
+        const limit = optionalPositiveInt(args, 'limit', 1, 100)
+
+        await this.ensureTargetAllowed(targetType, targetId)
+        this.ensureConnected()
+
+        const result = await this.deps.getChatHistory({
+          targetType,
+          targetId,
+          ...(limit !== undefined ? { limit } : {})
+        })
+        await this.safeAudit(
+          'MCP tool: tuitui_get_chat_history',
+          `${targetType}:${targetId}`,
+          'info'
+        )
+        return result
+      }
+
+      case 'tuitui_send_teams_post': {
+        const teamId = requireNonEmptyString(args, 'teamId')
+        const channelId = requireNonEmptyString(args, 'channelId')
+        const text = requireNonEmptyString(args, 'text')
+        const parentId = optionalString(args, 'parentId')
+        const tag = optionalString(args, 'tag')
+
+        await this.ensureTargetAllowed('channel', channelId, teamId)
+        this.ensureConnected()
+
+        const result = await this.deps.sendTeamsPost({
+          teamId,
+          channelId,
+          text,
+          ...(parentId !== undefined ? { parentId } : {}),
+          ...(tag !== undefined ? { tag } : {})
+        })
+        await this.safeAudit(
+          'MCP tool: tuitui_send_teams_post',
+          `channel:${teamId}:${channelId}`,
+          'info'
+        )
+        return result
+      }
+
+      case 'tuitui_get_teams_post_chain': {
+        const teamId = requireNonEmptyString(args, 'teamId')
+        const channelId = requireNonEmptyString(args, 'channelId')
+        const postId = requireNonEmptyString(args, 'postId')
+
+        await this.ensureTargetAllowed('channel', channelId, teamId)
+        this.ensureConnected()
+
+        const result = await this.deps.getTeamsPostChain({
+          teamId,
+          channelId,
+          postId
+        })
+        await this.safeAudit(
+          'MCP tool: tuitui_get_teams_post_chain',
+          `channel:${teamId}:${channelId} post=${postId}`,
+          'info'
+        )
+        return result
+      }
+
+      case 'tuitui_filespace_list': {
+        const spaceType = requireEnum(args, 'spaceType', [
+          'group',
+          'team',
+          'channel'
+        ] as const)
+        const spaceId = requireNonEmptyString(args, 'spaceId')
+
+        await this.ensureTargetAllowed(spaceType, spaceId)
+        this.ensureConnected()
+
+        const result = await this.deps.listFileSpace({ spaceType, spaceId })
+        await this.safeAudit(
+          'MCP tool: tuitui_filespace_list',
+          `${spaceType}:${spaceId}`,
+          'info'
+        )
+        return result
+      }
+
+      case 'tuitui_filespace_upload': {
+        const spaceType = requireEnum(args, 'spaceType', [
+          'group',
+          'team',
+          'channel'
+        ] as const)
+        const spaceId = requireNonEmptyString(args, 'spaceId')
+        const cloudPath = requireNonEmptyString(args, 'cloudPath')
+        const localPath = requireNonEmptyString(args, 'localPath')
+
+        this.ensureSafeFilePath(localPath)
+        await this.ensureTargetAllowed(spaceType, spaceId)
+        this.ensureConnected()
+
+        const result = await this.deps.uploadFileSpace({
+          spaceType,
+          spaceId,
+          cloudPath,
+          localPath
+        })
+        await this.safeAudit(
+          'MCP tool: tuitui_filespace_upload',
+          `${spaceType}:${spaceId} -> ${cloudPath}`,
+          'info'
+        )
+        return result
+      }
+
+      case 'tuitui_bridge_report_progress': {
+        const request_id = requireNonEmptyString(args, 'request_id')
+        const text = requireNonEmptyString(args, 'text')
+        const stage = optionalString(args, 'stage')
+
+        this.ensureConnected()
+
+        const result = await this.deps.bridgeReportProgress({
+          request_id,
+          text,
+          ...(stage !== undefined ? { stage } : {})
+        })
+        await this.safeAudit(
+          'MCP tool: tuitui_bridge_report_progress',
+          `request_id=${request_id}${stage ? ` stage=${stage}` : ''}`,
+          'info'
+        )
+        return result
+      }
+
+      case 'tuitui_bridge_complete': {
+        const request_id = requireNonEmptyString(args, 'request_id')
+        const answer = requireNonEmptyString(args, 'answer')
+
+        this.ensureConnected()
+
+        const result = await this.deps.bridgeComplete({ request_id, answer })
+        await this.safeAudit(
+          'MCP tool: tuitui_bridge_complete',
+          `request_id=${request_id}`,
+          'info'
+        )
+        return result
+      }
+
+      case 'tuitui_bridge_fail': {
+        const request_id = requireNonEmptyString(args, 'request_id')
+        const error = requireNonEmptyString(args, 'error')
+
+        this.ensureConnected()
+
+        const result = await this.deps.bridgeFail({ request_id, error })
+        await this.safeAudit(
+          'MCP tool: tuitui_bridge_fail',
+          `request_id=${request_id}`,
+          'info'
+        )
+        return result
+      }
+
+      case 'tuitui_bridge_ask': {
+        const conversation_key = requireNonEmptyString(args, 'conversation_key')
+        const question = requireNonEmptyString(args, 'question')
+        const options = parseBridgeAskOptions(args)
+
+        this.ensureConnected()
+
+        const result = await this.deps.bridgeAsk({
+          conversation_key,
+          question,
+          options
+        })
+        await this.safeAudit(
+          'MCP tool: tuitui_bridge_ask',
+          `conversation_key=${conversation_key} options=${options.length}`,
+          'info'
+        )
+        return result
+      }
+
+      case 'tuitui_bridge_notify': {
+        const conversation_key = requireNonEmptyString(args, 'conversation_key')
+        const text = requireNonEmptyString(args, 'text')
+
+        this.ensureConnected()
+
+        const result = await this.deps.bridgeNotify({ conversation_key, text })
+        await this.safeAudit(
+          'MCP tool: tuitui_bridge_notify',
+          `conversation_key=${conversation_key}`,
+          'info'
+        )
+        return result
+      }
+
+      case 'tuitui_bridge_send_file': {
+        const conversation_key = requireNonEmptyString(args, 'conversation_key')
+        const file_path = requireNonEmptyString(args, 'file_path')
+        const caption = optionalString(args, 'caption')
+
+        this.ensureSafeFilePath(file_path)
+        this.ensureConnected()
+
+        const result = await this.deps.bridgeSendFile({
+          conversation_key,
+          file_path,
+          ...(caption !== undefined ? { caption } : {})
+        })
+        await this.safeAudit(
+          'MCP tool: tuitui_bridge_send_file',
+          `conversation_key=${conversation_key}`,
+          'info'
+        )
+        return result
+      }
+
+      default:
+        throw new ToolArgumentError(`Unknown tool: ${toolName}`)
+    }
+  }
+}

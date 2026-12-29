@@ -1,0 +1,294 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "tuitui-bot",
+  "name": "Tuitui Bot",
+  "version": "0.1.0",
+  "description": "Bidirectional Tuitui (推推) integration for Orca: remote workspace/agent/terminal control, interactive cards, Agent step reporting, Teams post threads, Orca Bot webhook bridge, and built-in MCP server.",
+  "author": {
+    "name": "aitimos",
+    "url": "https://github.com/aitimos"
+  },
+  "repository": "https://github.com/aitimos/orca-tuitui-bot",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.276"
+  },
+  "pluginApi": 1,
+  "main": "dist/worker.mjs",
+  "contributes": {
+    "panels": [
+      {
+        "id": "tuitui-console",
+        "title": "Tuitui Bot",
+        "icon": "bot",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "tuitui-status",
+        "text": "Tuitui: Offline",
+        "icon": "bot",
+        "tone": "neutral",
+        "tooltip": "Tuitui Bot connection status (click to reconnect)",
+        "command": "tuitui.reconnect"
+      }
+    ],
+    "commands": [
+      {
+        "id": "tuitui.connect",
+        "title": "Tuitui: Connect",
+        "when": "global"
+      },
+      {
+        "id": "tuitui.disconnect",
+        "title": "Tuitui: Disconnect",
+        "when": "global"
+      },
+      {
+        "id": "tuitui.reconnect",
+        "title": "Tuitui: Reconnect",
+        "when": "global"
+      },
+      {
+        "id": "tuitui.syncShortcuts",
+        "title": "Tuitui: Sync Shortcut Commands",
+        "when": "global"
+      },
+      {
+        "id": "tuitui.generatePairCode",
+        "title": "Tuitui: Generate Admin Pairing Code",
+        "when": "global"
+      },
+      {
+        "id": "tuitui.pushSummary",
+        "title": "Tuitui: Push Focused Workspace Summary",
+        "when": "workspace"
+      },
+      {
+        "id": "tuitui.exportDiagnostics",
+        "title": "Tuitui: Export Redacted Diagnostics",
+        "when": "global"
+      }
+    ],
+    "events": [
+      { "on": "agent.status.changed" },
+      { "on": "workspace.created" },
+      { "on": "workspace.removed" },
+      { "on": "workspace.changed" }
+    ],
+    "hooks": [
+      {
+        "event": "agent.prompt.before",
+        "onError": "pass"
+      },
+      {
+        "event": "agent.tool.before",
+        "onError": "pass"
+      },
+      {
+        "event": "agent.tool.after",
+        "onError": "pass"
+      }
+    ],
+    "mcpServers": [
+      {
+        "name": "tuitui",
+        "url": "http://127.0.0.1:19471/mcp"
+      }
+    ],
+    "settings": [
+      {
+        "key": "appId",
+        "type": "string",
+        "title": "Tuitui Bot AppID",
+        "description": "AppID of your Tuitui bot (AppSecret is stored encrypted via Orca Secrets in the Tuitui Bot panel).",
+        "default": ""
+      },
+      {
+        "key": "apiBaseUrl",
+        "type": "string",
+        "title": "API Base URL",
+        "description": "Tuitui Bot REST API base URL.",
+        "default": "https://app.tuitui.cn/robot"
+      },
+      {
+        "key": "wsBaseUrl",
+        "type": "string",
+        "title": "WebSocket Base URL",
+        "description": "Tuitui Bot WebSocket event stream base URL.",
+        "default": "wss://app.tuitui.cn/robot"
+      },
+      {
+        "key": "autoConnect",
+        "type": "boolean",
+        "title": "Auto Connect on Startup",
+        "description": "Automatically connect to Tuitui when credentials are configured.",
+        "default": true
+      },
+      {
+        "key": "accessMode",
+        "type": "string",
+        "title": "Access Control Mode",
+        "description": "Allowlist restricts control to configured admins, accounts, groups, and Teams channels.",
+        "enum": ["allowlist", "open"],
+        "enumLabels": ["Allowlist (Recommended)", "Open"],
+        "default": "allowlist"
+      },
+      {
+        "key": "adminAccounts",
+        "type": "string",
+        "title": "Admin Accounts",
+        "description": "Comma or newline separated Tuitui accounts with full admin permissions.",
+        "multiline": true,
+        "placeholder": "alice, bob",
+        "default": ""
+      },
+      {
+        "key": "allowedAccounts",
+        "type": "string",
+        "title": "Allowed Operator Accounts",
+        "description": "Comma or newline separated Tuitui accounts allowed in direct chat or bound groups.",
+        "multiline": true,
+        "default": ""
+      },
+      {
+        "key": "allowedGroups",
+        "type": "string",
+        "title": "Allowed Groups",
+        "description": "Comma or newline separated Tuitui group IDs allowed to interact with the bot.",
+        "multiline": true,
+        "default": ""
+      },
+      {
+        "key": "allowedTeamsChannels",
+        "type": "string",
+        "title": "Allowed Teams Channels",
+        "description": "Comma or newline separated Teams channel IDs (or teamId:channelId) allowed to trigger threads.",
+        "multiline": true,
+        "default": ""
+      },
+      {
+        "key": "defaultAgent",
+        "type": "string",
+        "title": "Default CLI Agent",
+        "description": "Default CLI agent launched when a bound workspace has no active terminal.",
+        "enum": [
+          "claude",
+          "codex",
+          "gemini",
+          "antigravity",
+          "opencode",
+          "cursor",
+          "kimi",
+          "qwen-code"
+        ],
+        "default": "claude"
+      },
+      {
+        "key": "defaultTargetType",
+        "type": "string",
+        "title": "Fallback Notification Target Type",
+        "description": "Optional global fallback target for notifications when a workspace has no dedicated binding.",
+        "enum": ["none", "account", "group"],
+        "enumLabels": ["Disabled", "Direct Account", "Group"],
+        "default": "none"
+      },
+      {
+        "key": "defaultTargetId",
+        "type": "string",
+        "title": "Fallback Notification Target ID",
+        "description": "Account or group ID used when Fallback Notification Target Type is enabled.",
+        "default": ""
+      },
+      {
+        "key": "notifyOnBlocked",
+        "type": "boolean",
+        "title": "Notify When Agent Blocked / Waiting",
+        "description": "Send an interactive approval/reply card when an agent needs human input.",
+        "default": true
+      },
+      {
+        "key": "notifyOnDone",
+        "type": "boolean",
+        "title": "Notify When Agent Done",
+        "description": "Send a completion summary (with .log attachment if long) when an agent finishes.",
+        "default": true
+      },
+      {
+        "key": "notifyOnWorkspace",
+        "type": "boolean",
+        "title": "Notify on Workspace Create / Remove",
+        "description": "Send notifications to the fallback target when workspaces are created or removed.",
+        "default": false
+      },
+      {
+        "key": "enableAgentReport",
+        "type": "boolean",
+        "title": "Enable Agent Step Reporting (/openclaw/report)",
+        "description": "Report intermediate prompt and tool execution steps for Tuitui-triggered agent runs.",
+        "default": true
+      },
+      {
+        "key": "recentGroupContextLimit",
+        "type": "integer",
+        "title": "Recent Group Context Limit",
+        "description": "Number of recent group messages included inside [REFERENCE_CONTEXT] (0 to disable).",
+        "default": 10,
+        "minimum": 0,
+        "maximum": 50
+      },
+      {
+        "key": "botRequestTimeoutSec",
+        "type": "integer",
+        "title": "Orca Bot Bridge Timeout (Seconds)",
+        "description": "Timeout before a pending Orca Bot webhook bridge request is marked as timed out.",
+        "default": 600,
+        "minimum": 15,
+        "maximum": 3600
+      },
+      {
+        "key": "enableMcpServer",
+        "type": "boolean",
+        "title": "Enable Built-in Local MCP Server",
+        "description": "Expose Tuitui and Orca Bot Bridge MCP tools on 127.0.0.1.",
+        "default": true
+      },
+      {
+        "key": "mcpPort",
+        "type": "integer",
+        "title": "Local MCP Server Port",
+        "description": "Loopback port for the Streamable HTTP MCP server (default 19471).",
+        "default": 19471,
+        "minimum": 1024,
+        "maximum": 65535
+      },
+      {
+        "key": "mcpAllowAnyTarget",
+        "type": "boolean",
+        "title": "Allow MCP Tools to Send to Any Target",
+        "description": "When disabled (recommended), MCP send tools are restricted to bound conversations and allowlisted targets.",
+        "default": false
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "workspace:create" },
+    { "kind": "agent:read" },
+    { "kind": "agent:launch" },
+    { "kind": "terminal:send" },
+    { "kind": "terminal:read" },
+    { "kind": "automation:read" },
+    { "kind": "automation:write" },
+    { "kind": "history:read" },
+    { "kind": "notifications:show" },
+    { "kind": "storage:own" },
+    { "kind": "settings:own" },
+    { "kind": "secrets:own" }
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "name": "tuitui-bot",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/aitimos/orca-tuitui-bot.git"
+  },
+  "dependencies": {
+    "@qihoo/tuitui-bot-sdk": "^1.0.30"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "types": "/Applications/Orca.app/Contents/Resources/bin/orca plugin types .",
+    "validate": "/Applications/Orca.app/Contents/Resources/bin/orca plugin validate .",
+    "check": "/Applications/Orca.app/Contents/Resources/bin/orca plugin check .",
+    "test": "/Applications/Orca.app/Contents/Resources/bin/orca plugin test .",
+    "verify": "npm run build && npm run typecheck && npm run validate && npm run check && npm run test"
+  }
+}
