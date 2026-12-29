@@ -105,7 +105,7 @@ describe('Tuitui Bot panel v0.2.1 (src/panel.tsx)', () => {
 
     const diagnosticsBundle: DiagnosticsBundle = {
       exportedAt: 1_700_000_001_000,
-      pluginVersion: '0.2.7',
+      pluginVersion: '0.2.8',
       connectionStatus: 'connected',
       hasAppId: true,
       hasAppSecret: true,

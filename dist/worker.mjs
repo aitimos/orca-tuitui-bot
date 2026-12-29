@@ -6461,7 +6461,7 @@ var init_dist = __esm({
 });
 
 // src/shared/types.ts
-var PLUGIN_VERSION = "0.2.7";
+var PLUGIN_VERSION = "0.2.8";
 var DEFAULT_PLUGIN_SETTINGS = {
   appId: "",
   apiBaseUrl: "https://app.tuitui.cn/robot",
@@ -11480,15 +11480,33 @@ ${disclaimer}`;
   // ---------------------------------------------------------------------------
   async handleInteractiveAction(body) {
     const bodyRecord = body;
-    const rawRecord = isRecord2(body.data) ? body.data : bodyRecord;
-    const callback = rawRecord;
-    let { payload } = extractCallbackAction(callback);
-    if (!payload && rawRecord !== bodyRecord) {
-      payload = extractCallbackAction(bodyRecord).payload;
+    const rawData = isRecord2(body.data) ? body.data : bodyRecord;
+    let unwrapped = rawData;
+    if (isRecord2(rawData.message)) {
+      unwrapped = rawData.message;
+    } else if (typeof rawData.message === "string" && rawData.message.trim()) {
+      try {
+        const parsed = JSON.parse(rawData.message);
+        if (isRecord2(parsed)) unwrapped = parsed;
+      } catch {
+      }
+    }
+    const candidates = [unwrapped];
+    if (rawData !== unwrapped) candidates.push(rawData);
+    if (bodyRecord !== rawData && bodyRecord !== unwrapped) candidates.push(bodyRecord);
+    let payload = null;
+    for (const candidate of candidates) {
+      const extracted = extractCallbackAction(
+        candidate
+      );
+      if (extracted.payload) {
+        payload = extracted.payload;
+        break;
+      }
     }
     if (!payload) {
       this.orca.log(
-        `[router] Ignored interactive event "${body.event}" without decodable action payload (keys=${Object.keys(rawRecord).join(",")})`
+        `[router] Ignored interactive event "${body.event}" without decodable action payload (dataKeys=${Object.keys(rawData).join(",")}, msgKeys=${Object.keys(unwrapped).join(",")})`
       );
       return;
     }
@@ -11510,8 +11528,8 @@ ${disclaimer}`;
       }
       return "";
     };
-    const senderAccount = (body.user_account ?? "").trim() || extractAccount(rawRecord) || extractAccount(bodyRecord);
-    const senderName = (body.user_name ?? "").trim() || extractName(rawRecord) || extractName(bodyRecord) || senderAccount;
+    const senderAccount = (body.user_account ?? "").trim() || candidates.map(extractAccount).find((v) => v.length > 0) || "";
+    const senderName = (body.user_name ?? "").trim() || candidates.map(extractName).find((v) => v.length > 0) || senderAccount;
     const extractConversationGroupId = (obj) => {
       if (typeof obj.group_id === "string" && obj.group_id.trim()) return obj.group_id.trim();
       if (isRecord2(obj.conversation)) {
@@ -11523,11 +11541,11 @@ ${disclaimer}`;
       }
       return "";
     };
-    const groupId = (body.group_id ?? "").trim() || extractConversationGroupId(rawRecord) || extractConversationGroupId(bodyRecord);
+    const groupId = (body.group_id ?? "").trim() || candidates.map(extractConversationGroupId).find((v) => v.length > 0) || "";
     const kind = groupId ? "group" : "direct";
     const targetId = kind === "group" ? groupId : senderAccount;
     const toTarget = kind === "group" ? groupId ? { groupId } : void 0 : senderAccount ? { accounts: [senderAccount] } : void 0;
-    const cardMsgId = typeof callback.msgid === "string" && callback.msgid.trim() || typeof bodyRecord.msgid === "string" && bodyRecord.msgid.trim() || void 0;
+    const cardMsgId = candidates.map((c) => typeof c.msgid === "string" && c.msgid.trim() ? c.msgid.trim() : "").find((v) => v.length > 0) || void 0;
     const conversationKey = makeBindingId(kind, targetId || "unknown");
     const settings = await this.configStore.getSettings();
     const decision = this.accessControl.evaluate(

@@ -980,15 +980,41 @@ export class CommandRouter {
 
   private async handleInteractiveAction(body: TuituiEventBody): Promise<void> {
     const bodyRecord = body as unknown as Record<string, unknown>
-    const rawRecord = isRecord(body.data) ? body.data : bodyRecord
-    const callback = rawRecord as unknown as TuituiInteractiveCallbackMessage
-    let { payload } = extractCallbackAction(callback)
-    if (!payload && rawRecord !== bodyRecord) {
-      payload = extractCallbackAction(bodyRecord as unknown as TuituiInteractiveCallbackMessage).payload
+    const rawData = isRecord(body.data) ? body.data : bodyRecord
+
+    // Tuitui WebSocket `interactive_action` wraps the callback payload inside `data.message`
+    // (either as an object or a JSON-encoded string). Unwrap cleanly while remaining compatible
+    // with flat `data` or top-level shapes.
+    let unwrapped: Record<string, unknown> = rawData
+    if (isRecord(rawData.message)) {
+      unwrapped = rawData.message
+    } else if (typeof rawData.message === 'string' && rawData.message.trim()) {
+      try {
+        const parsed: unknown = JSON.parse(rawData.message)
+        if (isRecord(parsed)) unwrapped = parsed
+      } catch {
+        // Keep rawData if message is not JSON
+      }
     }
+
+    const candidates: Record<string, unknown>[] = [unwrapped]
+    if (rawData !== unwrapped) candidates.push(rawData)
+    if (bodyRecord !== rawData && bodyRecord !== unwrapped) candidates.push(bodyRecord)
+
+    let payload: ReturnType<typeof extractCallbackAction>['payload'] = null
+    for (const candidate of candidates) {
+      const extracted = extractCallbackAction(
+        candidate as unknown as TuituiInteractiveCallbackMessage
+      )
+      if (extracted.payload) {
+        payload = extracted.payload
+        break
+      }
+    }
+
     if (!payload) {
       this.orca.log(
-        `[router] Ignored interactive event "${body.event}" without decodable action payload (keys=${Object.keys(rawRecord).join(',')})`
+        `[router] Ignored interactive event "${body.event}" without decodable action payload (dataKeys=${Object.keys(rawData).join(',')}, msgKeys=${Object.keys(unwrapped).join(',')})`
       )
       return
     }
@@ -1018,12 +1044,11 @@ export class CommandRouter {
 
     const senderAccount =
       (body.user_account ?? '').trim() ||
-      extractAccount(rawRecord) ||
-      extractAccount(bodyRecord)
+      candidates.map(extractAccount).find((v) => v.length > 0) ||
+      ''
     const senderName =
       (body.user_name ?? '').trim() ||
-      extractName(rawRecord) ||
-      extractName(bodyRecord) ||
+      candidates.map(extractName).find((v) => v.length > 0) ||
       senderAccount
 
     const extractConversationGroupId = (obj: Record<string, unknown>): string => {
@@ -1044,8 +1069,8 @@ export class CommandRouter {
 
     const groupId =
       (body.group_id ?? '').trim() ||
-      extractConversationGroupId(rawRecord) ||
-      extractConversationGroupId(bodyRecord)
+      candidates.map(extractConversationGroupId).find((v) => v.length > 0) ||
+      ''
     const kind: 'direct' | 'group' = groupId ? 'group' : 'direct'
     const targetId = kind === 'group' ? groupId : senderAccount
     const toTarget: ToTarget | undefined =
@@ -1057,9 +1082,9 @@ export class CommandRouter {
           ? { accounts: [senderAccount] }
           : undefined
     const cardMsgId =
-      (typeof callback.msgid === 'string' && callback.msgid.trim()) ||
-      (typeof bodyRecord.msgid === 'string' && bodyRecord.msgid.trim()) ||
-      undefined
+      candidates
+        .map((c) => (typeof c.msgid === 'string' && c.msgid.trim() ? c.msgid.trim() : ''))
+        .find((v) => v.length > 0) || undefined
     const conversationKey = makeBindingId(kind, targetId || 'unknown')
 
     const settings = await this.configStore.getSettings()

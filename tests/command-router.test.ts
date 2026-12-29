@@ -916,6 +916,32 @@ describe('CommandRouter (v0.2.0 Pure Bot Bridge)', () => {
     assert.deepEqual(cardDispatches[0].body.option_labels, ['1A 2A'])
     assert.equal(env.sdkCalls.modifyInteractive.length, 1)
 
+    // Tuitui WebSocket wire format: `event: "interactive_action"` wrapping callback inside `data.message`
+    await env.botBridge.handleAsk({
+      conversation_key: groupConvKey,
+      question: 'Second confirmation',
+      options: ['Approve', 'Reject']
+    })
+    const card2 = (env.sdkCalls.sendInteractive[1] as {
+      interactive: { action: Array<{ value: string }> }
+    }).interactive
+    await env.router.handleEvent({
+      event: 'interactive_action',
+      data: {
+        message: {
+          msgid: 'card_grp_2',
+          user: { account: 'alice', name: 'Alice' },
+          conversation: { type: 'group', targeted: 'grp_1' },
+          action: [{ value: card2.action[0].value }]
+        }
+      }
+    } as unknown as TuituiEventBody)
+
+    const cardDispatches2 = env.webhookRequests.filter((r) => r.body.source === 'card_action')
+    assert.equal(cardDispatches2.length, 2)
+    assert.deepEqual(cardDispatches2[1].body.option_labels, ['Approve'])
+    assert.equal(env.sdkCalls.modifyInteractive.length, 2)
+
     env.botBridge.dispose()
   })
 

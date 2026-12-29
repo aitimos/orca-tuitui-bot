@@ -1,4 +1,4 @@
-export const PLUGIN_VERSION = '0.2.7'
+export const PLUGIN_VERSION = '0.2.8'
 
 export type AccessMode = 'allowlist' | 'open'
 
