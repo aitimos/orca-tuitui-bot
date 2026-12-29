@@ -1622,7 +1622,7 @@ function renderDiagnosticsTab(snapshot: PluginStateSnapshot, busy: string | null
     {
       label: '状态',
       value: snapshot.mcpServer.running
-        ? `运行中 (${snapshot.mcpServer.toolCount ?? 14} 工具)`
+        ? `运行中 (${snapshot.mcpServer.toolCount ?? 16} 工具)`
         : '未运行'
     },
     {

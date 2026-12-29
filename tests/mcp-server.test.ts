@@ -130,6 +130,19 @@ describe('TuituiMcpServer (Streamable HTTP JSON-RPC 2.0)', () => {
         return { ok: true, msgid: 'sent_1' }
       },
       getChatHistory: async () => ({ msgs: [] }),
+      searchChatHistory: async (p) => ({
+        count: 1,
+        matches: [{ user_account: 'alice', text: `matched:${p.query ?? ''}` }],
+        scannedMessages: 10,
+        pagesScanned: 1,
+        hasMore: false
+      }),
+      resolveConversationTarget: async (key) => {
+        if (key === 'tt_group_allowed') return { targetType: 'group', targetId: 'grp_1' }
+        throw new Error('forbidden: scoped key')
+      },
+      getFileUrls: async (fids) =>
+        Object.fromEntries(fids.map((fid) => [fid, `https://files.tuitui.test/${fid}`])),
       sendTeamsPost: async () => ({ ok: true }),
       getTeamsPostChain: async () => [],
       listFileSpace: async () => [],
@@ -173,7 +186,7 @@ describe('TuituiMcpServer (Streamable HTTP JSON-RPC 2.0)', () => {
       })
       assert.equal(notifRes.status, 202)
 
-      // 3. tools/list -> all 14 tools
+      // 3. tools/list -> all 16 tools
       const listRes = await sendRawHttp({
         port: status.port,
         path: '/mcp',
@@ -181,7 +194,7 @@ describe('TuituiMcpServer (Streamable HTTP JSON-RPC 2.0)', () => {
       })
       assert.equal(listRes.status, 200)
       const listJson = listRes.json as { result: { tools: Array<{ name: string }> } }
-      assert.equal(listJson.result.tools.length, 14)
+      assert.equal(listJson.result.tools.length, 16)
       assert.equal(listJson.result.tools.length, MCP_TOOLS.length)
 
       // 4. tuitui_list_bindings returns bindings + allowlisted accounts/groups
@@ -370,6 +383,56 @@ describe('TuituiMcpServer (Streamable HTTP JSON-RPC 2.0)', () => {
       assert.equal((groupHistOk.json as { result: { isError?: boolean } }).result.isError, undefined)
       settings.groupReplyMode = 'in-place'
       assert.ok(activityCount > 0)
+
+      // 7e. tuitui_search_chat_history enforces allowlist & supports conversation_key; tuitui_get_file_url resolves fids on demand
+      const searchChatOk = await sendRawHttp({
+        port: status.port,
+        path: '/mcp',
+        body: {
+          jsonrpc: '2.0',
+          id: 65,
+          method: 'tools/call',
+          params: {
+            name: 'tuitui_search_chat_history',
+            arguments: { conversation_key: 'tt_group_allowed', query: 'deploy', relativeTime: '7d' }
+          }
+        }
+      })
+      assert.equal((searchChatOk.json as { result: { isError?: boolean } }).result.isError, undefined)
+
+      const searchChatDenied = await sendRawHttp({
+        port: status.port,
+        path: '/mcp',
+        body: {
+          jsonrpc: '2.0',
+          id: 66,
+          method: 'tools/call',
+          params: {
+            name: 'tuitui_search_chat_history',
+            arguments: { targetType: 'group', targetId: 'grp_unlisted', query: 'secret' }
+          }
+        }
+      })
+      assert.equal((searchChatDenied.json as { result: { isError?: boolean } }).result.isError, true)
+
+      const fileUrlRes = await sendRawHttp({
+        port: status.port,
+        path: '/mcp',
+        body: {
+          jsonrpc: '2.0',
+          id: 67,
+          method: 'tools/call',
+          params: {
+            name: 'tuitui_get_file_url',
+            arguments: { fids: ['fid_1', 'fid_2'] }
+          }
+        }
+      })
+      const fileUrlPayload = JSON.parse(
+        (fileUrlRes.json as { result: { content: Array<{ text: string }> } }).result.content[0].text
+      ) as { count: number; urls: Record<string, string> }
+      assert.equal(fileUrlPayload.count, 2)
+      assert.equal(fileUrlPayload.urls['fid_1'], 'https://files.tuitui.test/fid_1')
 
       // 8. tuitui_bridge_complete
       const bridgeRes = await sendRawHttp({

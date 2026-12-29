@@ -33,6 +33,7 @@ import {
   type McpToolTrace
 } from './bot-bridge.js'
 import { CommandRouter } from './command-router.js'
+import { renderMessageText } from './context-builder.js'
 import {
   appendAllowlistEntry,
   ConfigStore,
@@ -45,7 +46,7 @@ import {
   readSafeLocalFile
 } from './helpers.js'
 import { TuituiMcpServer } from './mcp-server.js'
-import { isSensitiveLocalPath, maskWebhookUrl, redactSecrets } from './redact.js'
+import { isSensitiveLocalPath, maskWebhookUrl, redactObject, redactSecrets } from './redact.js'
 import { TeamsPostHandler } from './teams-handler.js'
 import { TuituiManager, type TuituiClientFactory } from './tuitui-manager.js'
 
@@ -488,14 +489,151 @@ export async function createWorkerRuntime(
       const fullText = title?.trim() ? `**${title.trim()}**\n\n${text}` : text
       return tuituiManager.sendMarkdownOrAttachment(target, fullText)
     },
-    getChatHistory: async ({ targetType, targetId, limit }) => {
+    getChatHistory: async ({
+      targetType,
+      targetId,
+      limit,
+      startTime,
+      endTime,
+      relativeTime,
+      cursor,
+      orderAsc
+    }) => {
       const client = requireConnectedClient()
+      const secrets = await configStore.getAllDynamicSecrets()
       const target: ToTarget =
         targetType === 'account' ? { accounts: [targetId] } : { groupId: targetId }
-      return client.im.getHistory(target, {
+      const raw = await client.im.getHistory(target, {
         limit: limit ?? 20,
+        ...(startTime ? { startTime } : {}),
+        ...(endTime ? { endTime } : {}),
+        ...(relativeTime ? { relativeTime } : {}),
+        ...(cursor ? { cursor } : {}),
+        ...(orderAsc !== undefined ? { orderAsc } : {}),
         compactForAgent: true
       })
+      return redactObject(raw, secrets)
+    },
+    resolveConversationTarget: (conversationKey) => botBridge.resolveImReadTarget(conversationKey),
+    searchChatHistory: async ({
+      targetType,
+      targetId,
+      query,
+      sender,
+      startTime,
+      endTime,
+      relativeTime,
+      cursor,
+      maxPages,
+      limit
+    }) => {
+      const client = requireConnectedClient()
+      const secrets = await configStore.getAllDynamicSecrets()
+      const target: ToTarget =
+        targetType === 'account' ? { accounts: [targetId] } : { groupId: targetId }
+      const pageLimit = Math.max(1, Math.min(10, maxPages ?? 5))
+      const matchCap = Math.max(1, Math.min(50, limit ?? 20))
+      const queryLower = query?.trim().toLowerCase() ?? ''
+      const senderLower = sender?.trim().toLowerCase() ?? ''
+
+      const matches: Array<{
+        msg_time?: string
+        user_name?: string
+        user_account?: string
+        text: string
+      }> = []
+      let currentCursor = cursor?.trim() || undefined
+      let pagesScanned = 0
+      let scannedMessages = 0
+      let hasMore = false
+      let nextCursor: string | undefined
+
+      while (pagesScanned < pageLimit && matches.length < matchCap) {
+        const res = (await client.im.getHistory(target, {
+          limit: 50,
+          ...(startTime ? { startTime } : {}),
+          ...(endTime ? { endTime } : {}),
+          ...(relativeTime ? { relativeTime } : {}),
+          ...(currentCursor ? { cursor: currentCursor } : {}),
+          compactForAgent: true
+        })) as {
+          msgs?: Array<Record<string, unknown>>
+          messages?: Array<Record<string, unknown>>
+          cursor?: string
+          has_more?: boolean
+        }
+        pagesScanned += 1
+
+        const pageMsgs = Array.isArray(res?.msgs)
+          ? res.msgs
+          : Array.isArray(res?.messages)
+            ? res.messages
+            : []
+        scannedMessages += pageMsgs.length
+
+        for (const msg of pageMsgs) {
+          if (matches.length >= matchCap) break
+          const uName = typeof msg.user_name === 'string' ? msg.user_name : ''
+          const uAcct = typeof msg.user_account === 'string' ? msg.user_account : ''
+          if (
+            senderLower &&
+            !uName.toLowerCase().includes(senderLower) &&
+            !uAcct.toLowerCase().includes(senderLower)
+          ) {
+            continue
+          }
+
+          const bodySource =
+            msg.data && typeof msg.data === 'object' && !Array.isArray(msg.data)
+              ? msg.data
+              : msg
+          const rendered = renderMessageText(bodySource).trim()
+          if (queryLower && !rendered.toLowerCase().includes(queryLower)) {
+            continue
+          }
+
+          const msgTime =
+            typeof msg.msg_time === 'string'
+              ? msg.msg_time
+              : typeof msg.timestamp === 'string' || typeof msg.timestamp === 'number'
+                ? String(msg.timestamp)
+                : undefined
+
+          matches.push({
+            ...(msgTime ? { msg_time: msgTime } : {}),
+            ...(uName ? { user_name: uName } : {}),
+            ...(uAcct ? { user_account: uAcct } : {}),
+            text: redactSecrets(rendered, secrets)
+          })
+        }
+
+        hasMore = Boolean(res?.has_more)
+        nextCursor = typeof res?.cursor === 'string' && res.cursor.trim() ? res.cursor.trim() : undefined
+        if (!hasMore || !nextCursor || nextCursor === currentCursor || pageMsgs.length === 0) {
+          break
+        }
+        currentCursor = nextCursor
+      }
+
+      return {
+        count: matches.length,
+        matches,
+        scannedMessages,
+        pagesScanned,
+        hasMore,
+        ...(nextCursor ? { nextCursor } : {})
+      }
+    },
+    getFileUrls: async (fids) => {
+      const client = requireConnectedClient()
+      if (!client.file) {
+        throw new Error('Tuitui file API is unavailable on current SDK client')
+      }
+      if (fids.length === 1) {
+        const url = await client.file.query(fids[0])
+        return url ? { [fids[0]]: url } : {}
+      }
+      return client.file.batchQuery(fids)
     },
     sendTeamsPost: async ({ teamId, channelId, text, parentId, tag }) => {
       const client = requireConnectedClient()

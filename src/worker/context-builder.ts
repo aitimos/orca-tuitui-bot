@@ -421,9 +421,10 @@ export function buildMessagePrompt(opts: BuildMessagePromptOptions): BuiltPrompt
   if (media.length > 0) {
     const mediaLines = media.map((m) => {
       const label = m.name ? `${m.name} (${m.mimeType})` : m.mimeType
-      return `- [${label}] ${m.url}`
+      const fidPart = m.fileId ? ` fid=${m.fileId}` : ''
+      return `- [${label}${fidPart}] ${m.url}`
     })
-    refSections.push(`Attachments / Media:\n${mediaLines.join('\n')}`)
+    refSections.push(`Attachments / Media (fetch on demand):\n${mediaLines.join('\n')}`)
   }
 
   if (opts.recentGroupMessages && opts.recentGroupMessages.length > 0) {
@@ -548,10 +549,12 @@ export function buildTeamsPostPrompt(opts: BuildTeamsPostPromptOptions): BuiltPr
   }
 
   if (media.length > 0) {
-    const mediaLines = media.map((m) =>
-      m.name ? `- [${m.name} (${m.mimeType})] ${m.url}` : `- [${m.mimeType}] ${m.url}`
-    )
-    refSections.push(`Post Attachments:\n${mediaLines.join('\n')}`)
+    const mediaLines = media.map((m) => {
+      const label = m.name ? `${m.name} (${m.mimeType})` : m.mimeType
+      const fidPart = m.fileId ? ` fid=${m.fileId}` : ''
+      return `- [${label}${fidPart}] ${m.url}`
+    })
+    refSections.push(`Post Attachments (fetch on demand):\n${mediaLines.join('\n')}`)
   }
 
   const rawText = (opts.userTextOverride ?? post.content ?? post.rich_text ?? '').trim()

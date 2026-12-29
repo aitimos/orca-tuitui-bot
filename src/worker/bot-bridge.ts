@@ -431,6 +431,53 @@ export class OrcaBotBridge {
     return handle ? { ...handle } : undefined
   }
 
+  /**
+   * Resolves a non-scoped opaque `conversation_key` (`tt_direct_*`, `tt_group_*`, or `priv_*`)
+   * into an IM history target (`account` or `group`) for read-only history/search lookups.
+   * Rejects `mem_*` / `unl_*` keys and validates appScope + pairing revision.
+   */
+  async resolveImReadTarget(
+    conversationKey: string
+  ): Promise<{ targetType: 'account' | 'group'; targetId: string }> {
+    this.assertNotScopedKey(conversationKey)
+    const settings = await this.configStore.getSettings()
+
+    if (conversationKey.startsWith(PRIVATE_REPLY_PREFIX)) {
+      const handle = this.replyHandles.get(conversationKey)
+      if (!handle) {
+        throw new Error(`Unknown private conversation_key: ${conversationKey}`)
+      }
+      const refusal = this.privatePairingRefusal(
+        handle.ownerAccount,
+        handle.pairingRevision,
+        settings
+      )
+      if (refusal) {
+        throw new BridgeForbiddenError(refusal)
+      }
+      if (handle.sourceKind !== 'group') {
+        throw new Error('This conversation_key maps to a Teams channel; use tuitui_get_teams_post_chain instead.')
+      }
+      return { targetType: 'group', targetId: handle.sourceTargetId }
+    }
+
+    const conv = this.conversations.get(conversationKey)
+    if (!conv) {
+      throw new Error(`Unknown conversation_key: ${conversationKey}`)
+    }
+    const currentScope = buildAppScope(settings.apiBaseUrl, settings.appId)
+    if (conv.appScope && conv.appScope !== currentScope) {
+      throw new BridgeForbiddenError('forbidden: conversation_key belongs to a different Tuitui app')
+    }
+    if (conv.kind === 'channel') {
+      throw new Error('This conversation_key maps to a Teams channel; use tuitui_get_teams_post_chain instead.')
+    }
+    return {
+      targetType: conv.kind === 'direct' ? 'account' : 'group',
+      targetId: conv.targetId
+    }
+  }
+
   getPendingRequest(requestId: string): Omit<PendingBotRequest, 'timer'> | undefined {
     const req = this.pendingRequests.get(requestId)
     if (!req) return undefined
@@ -1981,14 +2028,13 @@ export class OrcaBotBridge {
   private findUnambiguousReportableRequest(
     args: Record<string, unknown>
   ): PendingBotRequest | undefined {
+    const isActive = (req: PendingBotRequest): boolean =>
+      !req.completed && !req.revoked && !req.timedOut && !req.agentEnded
+
     const reqId = typeof args['request_id'] === 'string' ? args['request_id'].trim() : ''
     if (reqId) {
       const direct = this.pendingRequests.get(reqId)
-      return direct &&
-        !direct.ownerDm &&
-        !direct.completed &&
-        !direct.revoked &&
-        direct.agentContext
+      return direct && isActive(direct) && !direct.ownerDm && direct.agentContext
         ? direct
         : undefined
     }
@@ -1998,7 +2044,7 @@ export class OrcaBotBridge {
     if (convKey) {
       const matches: PendingBotRequest[] = []
       for (const req of this.pendingRequests.values()) {
-        if (req.completed || req.revoked) continue
+        if (!isActive(req)) continue
         if (req.conversationKey === convKey) matches.push(req)
       }
       if (matches.length === 1 && !matches[0].ownerDm && matches[0].agentContext) {
@@ -2012,7 +2058,7 @@ export class OrcaBotBridge {
     // and private sessions can never cross-contaminate each other's activity timeline.
     const allActive: PendingBotRequest[] = []
     for (const req of this.pendingRequests.values()) {
-      if (!req.completed && !req.revoked) {
+      if (isActive(req)) {
         allActive.push(req)
       }
     }

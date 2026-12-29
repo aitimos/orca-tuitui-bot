@@ -877,7 +877,12 @@ export class CommandRouter {
     if (!client) return []
     try {
       const res = await client.im.getHistory(target, { limit, compactForAgent: true })
-      const records = (res as { messages?: RecentHistoryItem[]; data?: RecentHistoryItem[] })
+      const records = res as {
+        msgs?: RecentHistoryItem[]
+        messages?: RecentHistoryItem[]
+        data?: RecentHistoryItem[]
+      }
+      if (Array.isArray(records.msgs)) return records.msgs
       if (Array.isArray(records.messages)) return records.messages
       if (Array.isArray(records.data)) return records.data
       if (Array.isArray(res)) return res as RecentHistoryItem[]

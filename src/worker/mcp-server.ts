@@ -85,7 +85,28 @@ export interface McpServerDeps {
     targetType: 'account' | 'group'
     targetId: string
     limit?: number
+    startTime?: string
+    endTime?: string
+    relativeTime?: string
+    cursor?: string
+    orderAsc?: boolean
   }): Promise<unknown>
+  searchChatHistory?: (params: {
+    targetType: 'account' | 'group'
+    targetId: string
+    query?: string
+    sender?: string
+    startTime?: string
+    endTime?: string
+    relativeTime?: string
+    cursor?: string
+    maxPages?: number
+    limit?: number
+  }) => Promise<unknown>
+  resolveConversationTarget?: (
+    conversationKey: string
+  ) => Promise<{ targetType: 'account' | 'group'; targetId: string }>
+  getFileUrls?: (fids: readonly string[]) => Promise<Record<string, string>>
   sendTeamsPost(params: {
     teamId: string
     channelId: string
@@ -203,28 +224,137 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'tuitui_get_chat_history',
     description:
-      'Retrieve recent chat history for a Tuitui direct account or group chat. Strictly restricted to allowlisted targets unless mcpAllowAnyTarget is enabled.',
+      'Fetch on-demand chat history for a Tuitui direct account or group chat (by targetType+targetId or conversation_key) with optional time range and cursor pagination. Strictly restricted to allowlisted targets unless mcpAllowAnyTarget is enabled.',
     inputSchema: {
       type: 'object',
       properties: {
         targetType: {
           type: 'string',
           enum: ['account', 'group'],
-          description: 'Conversation type: direct account or group.'
+          description: 'Conversation type: direct account or group (optional when conversation_key is provided).'
         },
         targetId: {
           type: 'string',
           minLength: 1,
-          description: 'Target Tuitui account ID or group ID.'
+          description: 'Target Tuitui account ID or group ID (optional when conversation_key is provided).'
+        },
+        conversation_key: {
+          type: 'string',
+          minLength: 1,
+          description: 'Optional opaque conversation_key from the inbound webhook payload (resolves to the mapped IM chat).'
         },
         limit: {
           type: 'integer',
           minimum: 1,
           maximum: 100,
-          description: 'Maximum number of recent messages to fetch.'
+          description: 'Maximum number of messages to fetch in this page (default 20).'
+        },
+        relativeTime: {
+          type: 'string',
+          description: 'Optional relative time window supported by Tuitui (e.g. "2h", "1d", "7d").'
+        },
+        startTime: {
+          type: 'string',
+          description: 'Optional start time boundary (ISO or YYYY-MM-DD HH:mm:ss).'
+        },
+        endTime: {
+          type: 'string',
+          description: 'Optional end time boundary (ISO or YYYY-MM-DD HH:mm:ss).'
+        },
+        cursor: {
+          type: 'string',
+          description: 'Pagination cursor returned by a previous call.'
+        },
+        orderAsc: {
+          type: 'boolean',
+          description: 'Return messages in ascending chronological order when true.'
         }
       },
-      required: ['targetType', 'targetId'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'tuitui_search_chat_history',
+    description:
+      'Search Tuitui direct or group chat history on demand by keyword, sender, and/or time window (paginates server-side and returns only matching redacted messages). Strictly restricted to allowlisted targets unless mcpAllowAnyTarget is enabled.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        targetType: {
+          type: 'string',
+          enum: ['account', 'group'],
+          description: 'Conversation type: direct account or group (optional when conversation_key is provided).'
+        },
+        targetId: {
+          type: 'string',
+          minLength: 1,
+          description: 'Target Tuitui account ID or group ID (optional when conversation_key is provided).'
+        },
+        conversation_key: {
+          type: 'string',
+          minLength: 1,
+          description: 'Optional opaque conversation_key from the inbound webhook payload.'
+        },
+        query: {
+          type: 'string',
+          description: 'Case-insensitive keyword or phrase to match in message text, quotes, links, or file names.'
+        },
+        sender: {
+          type: 'string',
+          description: 'Optional sender name or account filter.'
+        },
+        relativeTime: {
+          type: 'string',
+          description: 'Optional relative time window (e.g. "1d", "7d", "30d").'
+        },
+        startTime: {
+          type: 'string',
+          description: 'Optional start time boundary.'
+        },
+        endTime: {
+          type: 'string',
+          description: 'Optional end time boundary.'
+        },
+        cursor: {
+          type: 'string',
+          description: 'Optional cursor to continue searching older pages.'
+        },
+        maxPages: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 10,
+          description: 'Maximum pages (50 msgs/page) to scan in one call (default 5).'
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 50,
+          description: 'Maximum matched messages to return (default 20).'
+        }
+      },
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'tuitui_get_file_url',
+    description:
+      'Resolve fresh temporary download URLs on demand for one or more Tuitui attachment file IDs (fid) seen in inbound messages or chat history.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        fid: {
+          type: 'string',
+          minLength: 1,
+          description: 'Single Tuitui file ID (fid).'
+        },
+        fids: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 20,
+          items: { type: 'string', minLength: 1 },
+          description: 'Batch of 1-20 Tuitui file IDs (fids).'
+        }
+      },
       additionalProperties: false
     }
   },
@@ -1441,24 +1571,120 @@ export class TuituiMcpServer {
       }
 
       case 'tuitui_get_chat_history': {
-        const targetType = requireEnum(args, 'targetType', ['account', 'group'] as const)
-        const targetId = requireNonEmptyString(args, 'targetId')
+        const resolvedTarget = await this.resolveImHistoryTarget(args)
         const limit = optionalPositiveInt(args, 'limit', 1, 100)
+        const relativeTime = optionalString(args, 'relativeTime')?.trim() || undefined
+        const startTime = optionalString(args, 'startTime')?.trim() || undefined
+        const endTime = optionalString(args, 'endTime')?.trim() || undefined
+        const cursor = optionalString(args, 'cursor')?.trim() || undefined
+        const orderAsc = optionalBoolean(args, 'orderAsc')
 
-        await this.ensureTargetAllowed(targetType, targetId, undefined, false)
+        await this.ensureTargetAllowed(
+          resolvedTarget.targetType,
+          resolvedTarget.targetId,
+          undefined,
+          false
+        )
         this.ensureConnected()
 
         const result = await this.deps.getChatHistory({
-          targetType,
-          targetId,
-          ...(limit !== undefined ? { limit } : {})
+          targetType: resolvedTarget.targetType,
+          targetId: resolvedTarget.targetId,
+          ...(limit !== undefined ? { limit } : {}),
+          ...(relativeTime ? { relativeTime } : {}),
+          ...(startTime ? { startTime } : {}),
+          ...(endTime ? { endTime } : {}),
+          ...(cursor ? { cursor } : {}),
+          ...(orderAsc !== undefined ? { orderAsc } : {})
         })
         await this.safeAudit(
           'MCP tool: tuitui_get_chat_history',
-          `${targetType}:${targetId}`,
+          `${resolvedTarget.targetType}:${resolvedTarget.targetId}`,
           'info'
         )
         return result
+      }
+
+      case 'tuitui_search_chat_history': {
+        const resolvedTarget = await this.resolveImHistoryTarget(args)
+        const query = optionalString(args, 'query')?.trim() || undefined
+        const sender = optionalString(args, 'sender')?.trim() || undefined
+        const relativeTime = optionalString(args, 'relativeTime')?.trim() || undefined
+        const startTime = optionalString(args, 'startTime')?.trim() || undefined
+        const endTime = optionalString(args, 'endTime')?.trim() || undefined
+        const cursor = optionalString(args, 'cursor')?.trim() || undefined
+        const maxPages = optionalPositiveInt(args, 'maxPages', 1, 10)
+        const limit = optionalPositiveInt(args, 'limit', 1, 50)
+
+        if (!query && !sender && !relativeTime && !startTime && !endTime) {
+          throw new ToolArgumentError(
+            'Provide at least one filter: "query", "sender", "relativeTime", "startTime", or "endTime"'
+          )
+        }
+
+        await this.ensureTargetAllowed(
+          resolvedTarget.targetType,
+          resolvedTarget.targetId,
+          undefined,
+          false
+        )
+        this.ensureConnected()
+
+        if (!this.deps.searchChatHistory) {
+          throw new Error('Chat history search is not configured')
+        }
+
+        const result = await this.deps.searchChatHistory({
+          targetType: resolvedTarget.targetType,
+          targetId: resolvedTarget.targetId,
+          ...(query ? { query } : {}),
+          ...(sender ? { sender } : {}),
+          ...(relativeTime ? { relativeTime } : {}),
+          ...(startTime ? { startTime } : {}),
+          ...(endTime ? { endTime } : {}),
+          ...(cursor ? { cursor } : {}),
+          ...(maxPages !== undefined ? { maxPages } : {}),
+          ...(limit !== undefined ? { limit } : {})
+        })
+        await this.safeAudit(
+          'MCP tool: tuitui_search_chat_history',
+          `${resolvedTarget.targetType}:${resolvedTarget.targetId}`,
+          'info'
+        )
+        return result
+      }
+
+      case 'tuitui_get_file_url': {
+        const singleFid = optionalString(args, 'fid')?.trim()
+        const rawFids = args['fids']
+        const fidList: string[] = []
+        if (singleFid) fidList.push(singleFid)
+        if (rawFids !== undefined && rawFids !== null) {
+          if (!Array.isArray(rawFids)) {
+            throw new ToolArgumentError('Parameter "fids" must be an array of non-empty strings')
+          }
+          for (let i = 0; i < rawFids.length; i++) {
+            const item = rawFids[i]
+            if (typeof item !== 'string' || item.trim().length === 0) {
+              throw new ToolArgumentError(`fids[${i}] must be a non-empty string`)
+            }
+            fidList.push(item.trim())
+          }
+        }
+        const uniqueFids = Array.from(new Set(fidList))
+        if (uniqueFids.length === 0 || uniqueFids.length > 20) {
+          throw new ToolArgumentError('Provide between 1 and 20 file IDs via "fid" or "fids"')
+        }
+
+        this.ensureConnected()
+        if (!this.deps.getFileUrls) {
+          throw new Error('File URL resolution is not configured')
+        }
+
+        const urls = await this.deps.getFileUrls(uniqueFids)
+        const count = Object.keys(urls).length
+        await this.safeAudit('MCP tool: tuitui_get_file_url', `resolved=${count}/${uniqueFids.length}`, 'info')
+        return { count, urls }
       }
 
       case 'tuitui_send_teams_post': {
@@ -1666,5 +1892,20 @@ export class TuituiMcpServer {
       default:
         throw new ToolArgumentError(`Unknown tool: ${toolName}`)
     }
+  }
+
+  private async resolveImHistoryTarget(
+    args: Record<string, unknown>
+  ): Promise<{ targetType: 'account' | 'group'; targetId: string }> {
+    const convKey = optionalString(args, 'conversation_key')?.trim()
+    if (convKey) {
+      if (!this.deps.resolveConversationTarget) {
+        throw new ToolArgumentError('conversation_key resolution is not supported in this context')
+      }
+      return this.deps.resolveConversationTarget(convKey)
+    }
+    const targetType = requireEnum(args, 'targetType', ['account', 'group'] as const)
+    const targetId = requireNonEmptyString(args, 'targetId')
+    return { targetType, targetId }
   }
 }

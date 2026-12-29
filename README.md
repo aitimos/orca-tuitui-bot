@@ -58,12 +58,12 @@ orca automations create \
 | `/bind-bot <BotName>` | Admin | 将当前私聊/群聊固定绑定到指定 Orca Bot |
 | `/unbind` | Admin | 解除当前会话的专属绑定 |
 
-## 内置本地 MCP 工具（14 个）
+## 内置本地 MCP 工具（16 个）
 
 默认监听 `http://127.0.0.1:19471/mcp`（仅 loopback，校验 `Host`/`Origin` 与严格白名单）：
 
 - **Orca Bot Bridge 工具（6 个）**：`tuitui_bridge_report_progress`、`tuitui_bridge_complete`、`tuitui_bridge_fail`、`tuitui_bridge_ask`、`tuitui_bridge_notify`、`tuitui_bridge_send_file`
-- **通用推推工具（8 个）**：`tuitui_list_bindings`、`tuitui_search_users`、`tuitui_send_message`、`tuitui_get_chat_history`、`tuitui_send_teams_post`、`tuitui_get_teams_post_chain`、`tuitui_filespace_list`、`tuitui_filespace_upload`
+- **通用推推工具（10 个）**：`tuitui_list_bindings`、`tuitui_search_users`、`tuitui_send_message`、`tuitui_get_chat_history`、`tuitui_search_chat_history`、`tuitui_get_file_url`、`tuitui_send_teams_post`、`tuitui_get_teams_post_chain`、`tuitui_filespace_list`、`tuitui_filespace_upload`
 
 详细协议见 [docs/bot-bridge-protocol.md](docs/bot-bridge-protocol.md)。
 

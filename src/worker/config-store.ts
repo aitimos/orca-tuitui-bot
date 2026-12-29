@@ -202,8 +202,12 @@ function sanitizeEndpointForDiagnostics(
   try {
     const parsed = new URL(trimmed)
     // Preserve only protocol + host (with optional port) + path, stripping query tokens,
-    // fragments, and embedded basic-auth credentials.
-    return `${parsed.protocol}//${parsed.host}${parsed.pathname}`
+    // fragments, and embedded basic-auth credentials, then redact any path-embedded secrets.
+    return redactDiagnosticsString(
+      `${parsed.protocol}//${parsed.host}${parsed.pathname}`,
+      secrets,
+      piiTokens
+    )
   } catch {
     return redactDiagnosticsString(trimmed, secrets, piiTokens)
   }

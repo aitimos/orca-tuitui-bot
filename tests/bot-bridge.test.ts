@@ -28,7 +28,39 @@ function createMockTuituiClient() {
       modifyInteractive: async () => ({ errcode: 0 }),
       sendFile: async () => ({ errcode: 0 }),
       emojiReaction: async () => ({ errcode: 0 }),
-      getHistory: async () => ({ messages: [] })
+      getHistory: async (_to: unknown, opts?: { cursor?: string }) =>
+        opts?.cursor === 'p2'
+          ? {
+              errcode: 0,
+              cursor: '',
+              has_more: false,
+              msgs: [
+                {
+                  msg_time: '2026-12-28 10:00:00',
+                  user_account: 'alice_owner',
+                  user_name: 'Alice',
+                  text: '部署方案在第二个版本里'
+                }
+              ]
+            }
+          : {
+              errcode: 0,
+              cursor: 'p2',
+              has_more: true,
+              msgs: [
+                {
+                  msg_time: '2026-12-29 10:00:00',
+                  user_account: 'bob',
+                  user_name: 'Bob',
+                  text: '今天吃什么'
+                }
+              ]
+            }
+    },
+    file: {
+      query: async (fid: string) => `https://cdn.tuitui.test/${fid}`,
+      batchQuery: async (fids: string[]) =>
+        Object.fromEntries(fids.map((fid) => [fid, `https://cdn.tuitui.test/${fid}`]))
     },
     teams: {
       sendPost: async () => ({ errcode: 0, post_id: 'p_1' }),
@@ -307,6 +339,45 @@ describe('Worker v0.2.0 mountWorker integration (4 minimal capabilities)', () =>
       const readdedGrp = snapReadded.allowedTargets.find((t) => t.targetId === 'grp_alpha')
       assert.equal(readdedGrp?.allowAllMembers, false)
       assert.equal(readdedGrp?.allowedMemberCount, 0)
+
+      // 5c. On-demand paginated chat search & file URL resolution via real worker MCP handler
+      const searchExec = await (
+        rt.mcpServer as unknown as {
+          executeTool: (
+            name: string,
+            args: Record<string, unknown>
+          ) => Promise<{ isError?: boolean; content: Array<{ text: string }> }>
+        }
+      ).executeTool('tuitui_search_chat_history', {
+        targetType: 'group',
+        targetId: 'grp_alpha',
+        query: '部署方案',
+        maxPages: 3
+      })
+      assert.equal(searchExec.isError, undefined)
+      const searchData = JSON.parse(searchExec.content[0].text) as {
+        count: number
+        pagesScanned: number
+        matches: Array<{ text: string }>
+      }
+      assert.equal(searchData.count, 1)
+      assert.equal(searchData.pagesScanned, 2)
+      assert.ok(searchData.matches[0].text.includes('部署方案'))
+
+      const fidExec = await (
+        rt.mcpServer as unknown as {
+          executeTool: (
+            name: string,
+            args: Record<string, unknown>
+          ) => Promise<{ isError?: boolean; content: Array<{ text: string }> }>
+        }
+      ).executeTool('tuitui_get_file_url', { fid: 'fid_abc' })
+      assert.equal(fidExec.isError, undefined)
+      const fidData = JSON.parse(fidExec.content[0].text) as {
+        count: number
+        urls: Record<string, string>
+      }
+      assert.equal(fidData.urls['fid_abc'], 'https://cdn.tuitui.test/fid_abc')
 
       // 6. Export diagnostics: zero secrets, zero raw appId, zero account/group IDs or cached names
       const diag = await w.request('tuitui.exportDiagnostics')
