@@ -4,7 +4,6 @@ import type {
   TuituiTeamsPostData
 } from '@qihoo/tuitui-bot-sdk'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { PluginSettings } from '../shared/types.js'
 import { parseAccessList, type AccessControl } from './access-control.js'
 import type { OrcaBotBridge } from './bot-bridge.js'
 import { makeBindingId, type ConfigStore } from './config-store.js'
@@ -156,7 +155,7 @@ export class TeamsPostHandler {
     )
 
     // For read-only group_member requests, drop empty prompts silently and never allow /<BotName> switching
-    let targetBotName = await this.resolveDefaultBotName(binding?.botName, settings)
+    let targetBotName = await this.configStore.resolveDefaultBotName(binding?.botName, settings)
     let promptBody = cleanedText
 
     if (decision.role === 'group_member') {
@@ -250,23 +249,6 @@ export class TeamsPostHandler {
         text: `❌ ${result.error ?? '转发到 Orca Bot 失败。'}`
       })
     }
-  }
-
-  private async resolveDefaultBotName(
-    boundBotName: string | undefined,
-    settings: PluginSettings
-  ): Promise<string | null> {
-    if (boundBotName?.trim()) {
-      const route = await this.configStore.getBotRouteMeta(boundBotName)
-      if (route?.enabled) return route.name
-    }
-    if (settings.defaultBotName.trim()) {
-      const route = await this.configStore.getBotRouteMeta(settings.defaultBotName)
-      if (route?.enabled) return route.name
-    }
-    const routes = await this.configStore.listBotRoutes()
-    const enabled = routes.filter((r) => r.enabled)
-    return enabled.length === 1 ? enabled[0].name : null
   }
 
   private async sendErrorNotice(opts: {

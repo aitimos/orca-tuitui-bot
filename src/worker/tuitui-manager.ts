@@ -111,7 +111,7 @@ export class TuituiManager {
   private pendingCount = 0
   private connectionGen = 0
   private activeAppId = ''
-  private emojiUnsupportedLogged = false
+  private readonly unsupportedEmojiChannels = new Set<'im' | 'teams'>()
 
   constructor(options: TuituiManagerOptions) {
     this.orca = options.orca
@@ -454,6 +454,27 @@ export class TuituiManager {
     }
   }
 
+  private async applyEmojiReaction(
+    channel: 'im' | 'teams',
+    emoji: string,
+    call: () => Promise<unknown>
+  ): Promise<boolean> {
+    if (this.unsupportedEmojiChannels.has(channel)) return false
+    try {
+      await call()
+      return true
+    } catch (err) {
+      const msg = this.redactMessage(err instanceof Error ? err.message : String(err))
+      if (msg.includes('不合法的emoji')) {
+        this.unsupportedEmojiChannels.add(channel)
+      }
+      this.orca.log(
+        `[tuitui][debug] Ignored ${channel.toUpperCase()} emoji reaction failure (${emoji}): ${msg}`
+      )
+      return false
+    }
+  }
+
   async setEmojiReaction(
     target: ToTarget,
     messageId: string,
@@ -461,18 +482,10 @@ export class TuituiManager {
     cancel = false
   ): Promise<boolean> {
     const client = this.client
-    if (!client || !messageId || this.emojiUnsupportedLogged) return false
-    try {
-      await client.im.emojiReaction({ to: target, messageId, emoji, cancel })
-      return true
-    } catch (err) {
-      const msg = this.redactMessage(err instanceof Error ? err.message : String(err))
-      if (msg.includes('不合法的emoji')) {
-        this.emojiUnsupportedLogged = true
-      }
-      this.orca.log(`[tuitui][debug] Ignored IM emoji reaction failure (${emoji}): ${msg}`)
-      return false
-    }
+    if (!client || !messageId) return false
+    return this.applyEmojiReaction('im', emoji, () =>
+      client.im.emojiReaction({ to: target, messageId, emoji, cancel })
+    )
   }
 
   async setTeamsEmojiReaction(
@@ -484,14 +497,9 @@ export class TuituiManager {
   ): Promise<boolean> {
     const client = this.client
     if (!client || !postId) return false
-    try {
-      await client.teams.emojiReaction({ teamId, channelId, postId, emoji, cancel })
-      return true
-    } catch (err) {
-      const msg = this.redactMessage(err instanceof Error ? err.message : String(err))
-      this.orca.log(`[tuitui][debug] Ignored Teams emoji reaction failure (${emoji}): ${msg}`)
-      return false
-    }
+    return this.applyEmojiReaction('teams', emoji, () =>
+      client.teams.emojiReaction({ teamId, channelId, postId, emoji, cancel })
+    )
   }
 
   async markImMessageDone(target: ToTarget, messageId?: string): Promise<void> {

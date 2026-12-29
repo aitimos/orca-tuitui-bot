@@ -233,6 +233,21 @@ export class CommandRouter {
       return
     }
 
+    // Opportunistically refresh cached user & group display names for authorized senders
+    if (
+      (senderAccount && senderName && senderName !== senderAccount) ||
+      (kind === 'group' && groupId && groupName)
+    ) {
+      void this.configStore
+        .rememberDirectoryNames({
+          ...(senderAccount && senderName && senderName !== senderAccount
+            ? { users: { [senderAccount]: senderName } }
+            : {}),
+          ...(kind === 'group' && groupId && groupName ? { groups: { [groupId]: groupName } } : {})
+        })
+        .catch(() => {})
+    }
+
     const ownerDmSilent =
       kind === 'group' && decision.role === 'admin' && settings.groupReplyMode === 'owner-dm'
     const replyTarget: ToTarget = ownerDmSilent ? { accounts: [senderAccount] } : toTarget
@@ -624,7 +639,7 @@ export class CommandRouter {
 
   private async routeGroupMemberMessage(ctx: MessageContext): Promise<boolean> {
     const binding = await this.configStore.findBindingByTarget(ctx.kind, ctx.targetId)
-    const botName = await this.resolveDefaultBotName(binding?.botName, ctx.settings)
+    const botName = await this.configStore.resolveDefaultBotName(binding?.botName, ctx.settings)
     if (!botName) {
       return false
     }
@@ -635,7 +650,7 @@ export class CommandRouter {
     const binding = ctx.unlistedGroup
       ? undefined
       : await this.configStore.findBindingByTarget(ctx.kind, ctx.targetId)
-    const botName = await this.resolveDefaultBotName(binding?.botName, ctx.settings)
+    const botName = await this.configStore.resolveDefaultBotName(binding?.botName, ctx.settings)
 
     if (!botName) {
       await this.sendReply(
@@ -832,23 +847,6 @@ export class CommandRouter {
   // ---------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------
-
-  private async resolveDefaultBotName(
-    boundBotName: string | undefined,
-    settings: PluginSettings
-  ): Promise<string | null> {
-    if (boundBotName?.trim()) {
-      const route = await this.configStore.getBotRouteMeta(boundBotName)
-      if (route?.enabled) return route.name
-    }
-    if (settings.defaultBotName.trim()) {
-      const route = await this.configStore.getBotRouteMeta(settings.defaultBotName)
-      if (route?.enabled) return route.name
-    }
-    const routes = await this.configStore.listBotRoutes()
-    const enabled = routes.filter((r) => r.enabled)
-    return enabled.length === 1 ? enabled[0].name : null
-  }
 
   private async fetchRecentGroupHistorySafe(
     target: ToTarget,

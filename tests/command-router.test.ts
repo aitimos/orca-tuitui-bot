@@ -143,6 +143,12 @@ function createFakeEnvironment(opts?: {
         llm_output: (ctx: unknown, data: unknown) => {
           sdkCalls.agentReports.push({ event: 'llm_output', ctx: { ctx, data } })
         },
+        before_tool_call: (ctx: unknown, data: unknown) => {
+          sdkCalls.agentReports.push({ event: 'before_tool_call', ctx: { ctx, data } })
+        },
+        after_tool_call: (ctx: unknown, data: unknown) => {
+          sdkCalls.agentReports.push({ event: 'after_tool_call', ctx: { ctx, data } })
+        },
         agent_end: (ctx: unknown) => {
           sdkCalls.agentReports.push({ event: 'agent_end', ctx })
         }
@@ -521,7 +527,23 @@ describe('CommandRouter (v0.2.0 Pure Bot Bridge)', () => {
     assert.equal(env.webhookRequests.length, 1)
     const reqId = String(env.webhookRequests[0].body.request_id)
 
-    await env.botBridge.handleProgress({ request_id: reqId, text: '正在分析你的问题' })
+    await env.botBridge.handleProgress({
+      request_id: reqId,
+      text: '正在分析你的问题',
+      stage: 'planning',
+      silent: true
+    })
+    // silent progress does NOT post a chat message
+    assert.equal(env.sdkCalls.sendText.length, 0)
+
+    // MCP tool call tracing reports before_tool_call -> after_tool_call on the same frozen context
+    const trace = env.botBridge.reportMcpToolStart('tuitui_search_users', { keyword: '刘浩' })
+    assert.ok(trace)
+    env.botBridge.reportMcpToolEnd(trace, 'tuitui_search_users', {
+      ok: true,
+      result: { count: 1 }
+    })
+
     await env.botBridge.handleComplete({ request_id: reqId, answer: '我可以协助研发全流程' })
 
     const events = env.sdkCalls.agentReports.map((r) => r.event)
@@ -529,12 +551,61 @@ describe('CommandRouter (v0.2.0 Pure Bot Bridge)', () => {
       'message_received',
       'llm_input',
       'llm_output',
+      'before_tool_call',
+      'after_tool_call',
       'llm_output',
       'agent_end'
     ])
 
     // Same frozen context reused across start and end
-    assert.equal(env.sdkCalls.agentReports[0].ctx, env.sdkCalls.agentReports[4].ctx)
+    assert.equal(env.sdkCalls.agentReports[0].ctx, env.sdkCalls.agentReports[6].ctx)
+
+    env.botBridge.dispose()
+  })
+
+  test('handleComplete keeps pending request retryable when Tuitui delivery fails transiently', async () => {
+    const env = createFakeEnvironment()
+    await env.connectMock()
+    await env.seedBotRoute('ReleaseBot', 'https://orca.local/hooks/release')
+
+    const client = env.tuituiManager.getClient()!
+    const origSendText = client.im.sendText
+    let failOnce = true
+    client.im.sendText = async (p: Parameters<typeof origSendText>[0]) => {
+      if (failOnce) {
+        failOnce = false
+        throw new Error('transient 502 bad gateway')
+      }
+      return origSendText(p)
+    }
+
+    const dispatched = await env.botBridge.dispatchToBot({
+      botName: 'ReleaseBot',
+      kind: 'direct',
+      targetId: 'alice',
+      senderAccount: 'alice',
+      senderRole: 'admin',
+      text: 'retry test'
+    })
+    assert.equal(dispatched.ok, true)
+
+    await assert.rejects(
+      () =>
+        env.botBridge.handleComplete({
+          request_id: dispatched.requestId!,
+          answer: 'final answer'
+        }),
+      /502/
+    )
+    // Pending request must still exist so Bot can retry cleanly
+    assert.equal(env.botBridge.getPendingCount(), 1)
+
+    const retryOk = await env.botBridge.handleComplete({
+      request_id: dispatched.requestId!,
+      answer: 'final answer'
+    })
+    assert.equal(retryOk.ok, true)
+    assert.equal(env.botBridge.getPendingCount(), 0)
 
     env.botBridge.dispose()
   })

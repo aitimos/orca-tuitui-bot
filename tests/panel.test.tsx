@@ -73,21 +73,18 @@ function makeSnapshot(overrides?: Partial<PluginStateSnapshot>): PluginStateSnap
         allowedMembers: []
       }
     ],
-    groupMemberChatIdsResolved: [],
-    groupMemberAllowlistResolved: {},
     mcpServer: {
       enabled: true,
       running: true,
       url: 'http://127.0.0.1:19471/mcp',
       port: 19471,
       allowAnyTarget: false,
-      toolCount: 13
+      toolCount: 14
     },
     shortcutSync: {
       synced: true,
       count: 6
     },
-    checklist: [],
     auditLogs: [
       {
         id: 'log_1',
@@ -108,7 +105,7 @@ describe('Tuitui Bot panel v0.2.1 (src/panel.tsx)', () => {
 
     const diagnosticsBundle: DiagnosticsBundle = {
       exportedAt: 1_700_000_001_000,
-      pluginVersion: '0.2.1',
+      pluginVersion: '0.2.3',
       connectionStatus: 'connected',
       hasAppId: true,
       hasAppSecret: true,

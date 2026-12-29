@@ -145,6 +145,63 @@ function isTargetInAllowedLists(
 }
 
 /**
+ * Checks whether a target entry (`groupId`, `channelId`, or `teamId:channelId`)
+ * is currently present in `allowedGroups` or `allowedTeamsChannels`.
+ */
+export function isTargetEntryAllowlisted(
+  targetEntry: string,
+  settings: Pick<PluginSettings, 'allowedGroups' | 'allowedTeamsChannels'>
+): boolean {
+  return isTargetInAllowedLists(
+    targetEntry,
+    parseAccessList(settings.allowedGroups),
+    parseAccessList(settings.allowedTeamsChannels)
+  )
+}
+
+/**
+ * Removes a target entry (`groupId`, `channelId`, or `teamId:channelId`) from
+ * `groupMemberChatIds` and `groupMemberAllowlist` so removing a target from the
+ * allowlist also clears any stale member read-only permissions.
+ */
+export function pruneTargetFromMemberPolicies(
+  targetEntry: string,
+  kind: 'group' | 'channel',
+  settings: Pick<PluginSettings, 'groupMemberChatIds' | 'groupMemberAllowlist'>
+): { groupMemberChatIds: string; groupMemberAllowlist: string } {
+  const clean = targetEntry.trim()
+  const colonIdx = kind === 'channel' ? clean.indexOf(':') : -1
+  const teamId = colonIdx > 0 ? clean.slice(0, colonIdx).trim() : undefined
+  const channelId = colonIdx > 0 ? clean.slice(colonIdx + 1).trim() : clean
+
+  const matches = (entry: string): boolean => {
+    const trimmed = entry.trim()
+    if (!trimmed) return false
+    if (trimmed === clean) return true
+    if (kind === 'channel') {
+      return matchesChannelTarget(trimmed, channelId, teamId)
+    }
+    return false
+  }
+
+  const nextWhole = parseAccessList(settings.groupMemberChatIds)
+    .filter((entry) => !matches(entry))
+    .join('\n')
+
+  const allowMap = parseGroupMemberAllowlist(settings.groupMemberAllowlist)
+  for (const key of Object.keys(allowMap)) {
+    if (matches(key)) {
+      delete allowMap[key]
+    }
+  }
+
+  return {
+    groupMemberChatIds: nextWhole,
+    groupMemberAllowlist: serializeGroupMemberAllowlist(allowMap)
+  }
+}
+
+/**
  * Returns the effective whole-group/channel read-only opt-in targets, strictly intersected
  * with `allowedGroups` / `allowedTeamsChannels`.
  */

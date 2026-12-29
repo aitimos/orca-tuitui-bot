@@ -1,26 +1,28 @@
 import type { ToTarget, TuituiEventBody } from '@qihoo/tuitui-bot-sdk'
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import type {} from '../shared/protocol.js'
-import type {
-  AllowedTargetSummary,
-  ConversationBinding,
-  DiagnosticsBundle,
-  DirectoryUserItem,
-  GroupMemberItem,
-  GroupReplyMode,
-  OrcaBotRouteMeta,
-  PluginSettings,
-  PluginStateSnapshot,
-  RobotGroupItem,
-  SetupChecklistItem
+import {
+  PLUGIN_VERSION,
+  type AllowedTargetSummary,
+  type ConversationBinding,
+  type DiagnosticsBundle,
+  type DirectoryUserItem,
+  type GroupMemberItem,
+  type GroupReplyMode,
+  type OrcaBotRouteMeta,
+  type PluginSettings,
+  type PluginStateSnapshot,
+  type RobotGroupItem
 } from '../shared/types.js'
 import {
   AccessControl,
   effectiveGroupMemberAllowlist,
   effectiveGroupMemberChatIds,
+  isTargetEntryAllowlisted,
   PairingManager,
   parseAccessList,
   parseGroupMemberAllowlist,
+  pruneTargetFromMemberPolicies,
   serializeGroupMemberAllowlist
 } from './access-control.js'
 import {
@@ -46,7 +48,7 @@ import { isSensitiveLocalPath, maskWebhookUrl, redactSecrets } from './redact.js
 import { TeamsPostHandler } from './teams-handler.js'
 import { TuituiManager, type TuituiClientFactory } from './tuitui-manager.js'
 
-export const PLUGIN_VERSION = '0.2.2'
+export { PLUGIN_VERSION }
 const MCP_ACTIVITY_THROTTLE_MS = 60_000
 
 export interface WorkerRuntimeOverrides {
@@ -203,157 +205,6 @@ function buildAllowedTargetsSummary(
   }
 
   return summaries
-}
-
-function buildSetupChecklist(opts: {
-  settings: PluginSettings
-  hasAppSecret: boolean
-  connectionStatus: PluginStateSnapshot['connectionStatus']
-  lastError?: string
-  adminCount: number
-  botRoutes: readonly OrcaBotRouteMeta[]
-  mcpRunning: boolean
-  mcpLastSeenAt?: number
-  mcpLastError?: string
-}): SetupChecklistItem[] {
-  const items: SetupChecklistItem[] = []
-
-  // 1. Credentials
-  const hasAppId = opts.settings.appId.trim().length > 0
-  if (hasAppId && opts.hasAppSecret) {
-    items.push({
-      id: 'credentials',
-      title: '1. 配置推推机器人 AppID 与加密 AppSecret',
-      status: 'done',
-      detail: 'AppID 与加密存储的 AppSecret 均已就绪。'
-    })
-  } else {
-    items.push({
-      id: 'credentials',
-      title: '1. 配置推推机器人 AppID 与加密 AppSecret',
-      status: 'pending',
-      detail:
-        !hasAppId && !opts.hasAppSecret
-          ? '请在“凭据与安全”标签页填写 AppID 与 AppSecret。'
-          : !hasAppId
-            ? '尚未填写 AppID。'
-            : '尚未保存加密 AppSecret。'
-    })
-  }
-
-  // 2. WebSocket connection
-  if (opts.connectionStatus === 'connected') {
-    items.push({
-      id: 'connection',
-      title: '2. 建立推推 WebSocket 长连接',
-      status: 'done',
-      detail: '已在线并实时监听私聊、群聊、交互卡片和 Teams 频道事件。'
-    })
-  } else if (opts.connectionStatus === 'error') {
-    items.push({
-      id: 'connection',
-      title: '2. 建立推推 WebSocket 长连接',
-      status: 'error',
-      detail: opts.lastError || '连接失败，请检查凭据与网络配置。'
-    })
-  } else if (opts.connectionStatus === 'connecting' || opts.connectionStatus === 'reconnecting') {
-    items.push({
-      id: 'connection',
-      title: '2. 建立推推 WebSocket 长连接',
-      status: 'warning',
-      detail: '正在建立与推推的长连接...'
-    })
-  } else {
-    items.push({
-      id: 'connection',
-      title: '2. 建立推推 WebSocket 长连接',
-      status: 'pending',
-      detail: '当前离线，点击顶部“连接”按钮或启用自动连接。'
-    })
-  }
-
-  // 3. Admin pairing
-  if (opts.adminCount > 0) {
-    items.push({
-      id: 'admin',
-      title: '3. 完成管理员认主 (/pair)',
-      status: 'done',
-      detail: `已配置 ${opts.adminCount} 位管理员（访问模式：${opts.settings.accessMode}，群聊回复：${opts.settings.groupReplyMode}）。`
-    })
-  } else if (opts.settings.accessMode === 'open') {
-    items.push({
-      id: 'admin',
-      title: '3. 完成管理员认主 (/pair)',
-      status: 'warning',
-      detail: '当前处于开放模式且未设置管理员，建议通过 /pair 认领管理员。'
-    })
-  } else {
-    items.push({
-      id: 'admin',
-      title: '3. 完成管理员认主 (/pair)',
-      status: 'pending',
-      detail: '尚未配置管理员账号，请生成 6 位配对码并私聊机器人发送 /pair <码>。'
-    })
-  }
-
-  // 4. Local MCP Server & Orca Bot tool connection
-  if (!opts.settings.enableMcpServer) {
-    items.push({
-      id: 'mcp',
-      title: '4. 为 Orca Bot 挂载本地 MCP 回传工具',
-      status: 'warning',
-      detail: '内置 MCP 服务已禁用，Orca Bot 无法调用 tuitui_bridge_* 回传结果。'
-    })
-  } else if (opts.mcpRunning && opts.mcpLastSeenAt) {
-    items.push({
-      id: 'mcp',
-      title: '4. 为 Orca Bot 挂载本地 MCP 回传工具',
-      status: 'done',
-      detail: `本地 MCP 在 127.0.0.1:${opts.settings.mcpPort} 运行中，已收到 Bot 工具调用。`
-    })
-  } else if (opts.mcpRunning) {
-    items.push({
-      id: 'mcp',
-      title: '4. 为 Orca Bot 挂载本地 MCP 回传工具',
-      status: 'warning',
-      detail: `MCP 服务已在 127.0.0.1:${opts.settings.mcpPort} 就绪，请复制下方 orca bot tools add 命令挂载给 Bot。`
-    })
-  } else {
-    items.push({
-      id: 'mcp',
-      title: '4. 为 Orca Bot 挂载本地 MCP 回传工具',
-      status: opts.mcpLastError ? 'error' : 'pending',
-      detail: opts.mcpLastError || '本地 MCP 服务尚未运行。'
-    })
-  }
-
-  // 5. Orca Bot Route & Round-Trip Verification
-  const enabledRoutes = opts.botRoutes.filter((r) => r.enabled)
-  const verifiedRoutes = enabledRoutes.filter((r) => Boolean(r.verifiedAt))
-  if (verifiedRoutes.length > 0) {
-    items.push({
-      id: 'bot-route',
-      title: '5. 配置 Orca Bot Webhook 路由并完成往返验证',
-      status: 'done',
-      detail: `已验证 ${verifiedRoutes.length} / ${enabledRoutes.length} 条启用中的 Bot 路由。`
-    })
-  } else if (enabledRoutes.length > 0) {
-    items.push({
-      id: 'bot-route',
-      title: '5. 配置 Orca Bot Webhook 路由并完成往返验证',
-      status: 'pending',
-      detail: `已配置 ${enabledRoutes.length} 条 Bot 路由（尚未往返验证），在推推私聊机器人发一句“测试”完成验证。`
-    })
-  } else {
-    items.push({
-      id: 'bot-route',
-      title: '5. 配置 Orca Bot Webhook 路由并完成往返验证',
-      status: 'pending',
-      detail: '复制下方 orca automations create 命令创建 Webhook 自动化，并在“Bot 路由与绑定”中保存 URL。'
-    })
-  }
-
-  return items
 }
 
 export async function createWorkerRuntime(
@@ -527,9 +378,125 @@ export async function createWorkerRuntime(
       tuituiManager.getStatus() === 'connected' && tuituiManager.getClient() !== null,
     getSettings: () => configStore.getSettings(),
     listBindings: () => configStore.listBindings(),
+    listAllowlistedTargets: async () => {
+      const [settings, bindings, cache] = await Promise.all([
+        configStore.getSettings(),
+        configStore.listBindings(),
+        configStore.getDirectoryCache()
+      ])
+      const admins = parseAccessList(settings.adminAccounts)
+      const adminLower = new Set(admins.map((a) => a.toLowerCase()))
+      const operators = parseAccessList(settings.allowedAccounts).filter(
+        (a) => !adminLower.has(a.toLowerCase())
+      )
+      const accounts = [
+        ...admins.map((account) => ({
+          account,
+          ...(cache.users[account.toLowerCase()] ? { name: cache.users[account.toLowerCase()] } : {}),
+          role: 'admin' as const
+        })),
+        ...operators.map((account) => ({
+          account,
+          ...(cache.users[account.toLowerCase()] ? { name: cache.users[account.toLowerCase()] } : {}),
+          role: 'operator' as const
+        }))
+      ]
+      const targets = buildAllowedTargetsSummary(settings, bindings, cache)
+      const groups = targets
+        .filter((t) => t.kind === 'group')
+        .map((t) => ({ groupId: t.targetId, ...(t.name ? { name: t.name } : {}) }))
+      const channels = targets
+        .filter((t) => t.kind === 'channel')
+        .map((t) => ({
+          targetId: t.targetId,
+          ...(t.teamId ? { teamId: t.teamId } : {}),
+          ...(t.name ? { name: t.name } : {})
+        }))
+      return { accounts, groups, channels }
+    },
+    searchUsers: async ({ keyword, allowAnyTarget }) => {
+      const [settings, cache] = await Promise.all([
+        configStore.getSettings(),
+        configStore.getDirectoryCache()
+      ])
+      const allowedSet = new Set(
+        [
+          ...parseAccessList(settings.adminAccounts),
+          ...parseAccessList(settings.allowedAccounts)
+        ].map((a) => a.toLowerCase())
+      )
+      const kwLower = keyword.toLowerCase()
+      const results: Array<{
+        account: string
+        name?: string
+        dept?: string
+        inAllowlist: boolean
+      }> = []
+      const seen = new Set<string>()
+
+      // 1. Always match locally cached allowlisted accounts first
+      for (const acct of [
+        ...parseAccessList(settings.adminAccounts),
+        ...parseAccessList(settings.allowedAccounts)
+      ]) {
+        const lower = acct.toLowerCase()
+        if (seen.has(lower)) continue
+        const cachedName = cache.users[lower]
+        if (
+          lower.includes(kwLower) ||
+          (cachedName && cachedName.toLowerCase().includes(kwLower))
+        ) {
+          seen.add(lower)
+          results.push({
+            account: acct,
+            ...(cachedName ? { name: cachedName } : {}),
+            inAllowlist: true
+          })
+        }
+      }
+
+      // 2. Query live Tuitui directory; strictly filter to allowlisted accounts unless allowAnyTarget is enabled
+      const client = tuituiManager.getClient()
+      if (client?.user?.search) {
+        const rawList = await client.user.search(keyword)
+        const nameUpdates: Record<string, string> = {}
+        for (const item of rawList) {
+          const parsed = normalizeUserSearchItem(item)
+          if (!parsed) continue
+          const lower = parsed.account.toLowerCase()
+          const inAllowlist = allowedSet.has(lower)
+          if (!allowAnyTarget && !inAllowlist) continue
+          if (parsed.name && inAllowlist) {
+            nameUpdates[lower] = parsed.name
+          }
+          if (seen.has(lower)) {
+            const existing = results.find((r) => r.account.toLowerCase() === lower)
+            if (existing) {
+              if (parsed.name) existing.name = parsed.name
+              if (parsed.dept) existing.dept = parsed.dept
+            }
+            continue
+          }
+          seen.add(lower)
+          results.push({ ...parsed, inAllowlist })
+        }
+        if (Object.keys(nameUpdates).length > 0) {
+          await configStore.rememberDirectoryNames({ users: nameUpdates }).catch(() => {})
+        }
+      }
+
+      return results.slice(0, 20)
+    },
     isTargetAllowed: isTargetAllowedForMcp,
     isSensitivePath: (filePath) => isSensitiveLocalPath(filePath),
     onActivity: recordMcpActivity,
+    onToolStart: (toolName, args) => botBridge.reportMcpToolStart(toolName, args),
+    onToolFinish: (trace, toolName, outcome) =>
+      botBridge.reportMcpToolEnd(
+        trace as { requestId: string; toolCallId: string } | null,
+        toolName,
+        outcome
+      ),
     onAudit: async (summary, detail, level = 'info') => {
       await configStore.appendAuditLog({
         level,
@@ -675,18 +642,6 @@ export async function createWorkerRuntime(
     const shortcutSync = tuituiManager.getShortcutSyncStatus()
     const selfCheck = botBridge.getSelfCheckSnapshot()
 
-    const checklist = buildSetupChecklist({
-      settings,
-      hasAppSecret,
-      connectionStatus,
-      lastError,
-      adminCount: adminAccountsResolved.length,
-      botRoutes,
-      mcpRunning: mcpStatus.running,
-      mcpLastSeenAt: setupMeta.mcpLastSeenAt,
-      mcpLastError: mcpStatus.lastError
-    })
-
     const orderedLogs = [...auditLogs].sort((a, b) => b.timestamp - a.timestamp)
 
     return {
@@ -707,11 +662,8 @@ export async function createWorkerRuntime(
       ...(setupMeta.mcpLastSeenAt !== undefined ? { mcpLastSeenAt: setupMeta.mcpLastSeenAt } : {}),
       discoveredTargets,
       allowedTargets: buildAllowedTargetsSummary(settings, bindings, directoryCache),
-      groupMemberChatIdsResolved: effectiveGroupMemberChatIds(settings),
-      groupMemberAllowlistResolved: effectiveGroupMemberAllowlist(settings),
       mcpServer: mcpStatus,
       shortcutSync,
-      checklist,
       auditLogs: orderedLogs
     }
   }
@@ -908,8 +860,11 @@ export async function createWorkerRuntime(
         patch.wsBaseUrl = input.wsBaseUrl.trim()
       }
 
-      await configStore.updateSettings(patch)
-      if (prevSettings.appId !== appId) {
+      const nextSettings = await configStore.updateSettings(patch)
+      if (
+        buildAppScope(prevSettings.apiBaseUrl, prevSettings.appId) !==
+        buildAppScope(nextSettings.apiBaseUrl, nextSettings.appId)
+      ) {
         tuituiManager.resetBotProfile()
         await botBridge.closeRevokedScopedRequests()
       }
@@ -1067,9 +1022,7 @@ export async function createWorkerRuntime(
         throw toJsonError('invalid_params', 'targetId is required.')
       }
       const settings = await configStore.getSettings()
-      const allowlisted =
-        parseAccessList(settings.allowedGroups).includes(targetId) ||
-        parseAccessList(settings.allowedTeamsChannels).includes(targetId)
+      const allowlisted = isTargetEntryAllowlisted(targetId, settings)
       if (!allowlisted && input.enabled) {
         throw toJsonError(
           'forbidden',
@@ -1099,9 +1052,7 @@ export async function createWorkerRuntime(
         throw toJsonError('invalid_params', 'targetId is required.')
       }
       const settings = await configStore.getSettings()
-      const allowlisted =
-        parseAccessList(settings.allowedGroups).includes(targetId) ||
-        parseAccessList(settings.allowedTeamsChannels).includes(targetId)
+      const allowlisted = isTargetEntryAllowlisted(targetId, settings)
       if (!allowlisted) {
         throw toJsonError(
           'forbidden',
@@ -1338,7 +1289,11 @@ export async function createWorkerRuntime(
       const nextGroups = input.enabled
         ? appendAllowlistEntry(settings.allowedGroups, groupId)
         : removeAllowlistEntry(settings.allowedGroups, groupId)
-      const nextSettings = await configStore.updateSettings({ allowedGroups: nextGroups })
+      const patch: Partial<PluginSettings> = { allowedGroups: nextGroups }
+      if (!input.enabled) {
+        Object.assign(patch, pruneTargetFromMemberPolicies(groupId, 'group', settings))
+      }
+      const nextSettings = await configStore.updateSettings(patch)
       if (input.enabled) {
         await configStore.removeDiscoveredTarget(`group:${groupId}`).catch(() => {})
       }
@@ -1364,7 +1319,11 @@ export async function createWorkerRuntime(
       const settings = await configStore.getSettings()
       const field = input.kind === 'channel' ? 'allowedTeamsChannels' : 'allowedGroups'
       const nextVal = removeAllowlistEntry(settings[field], id)
-      const nextSettings = await configStore.updateSettings({ [field]: nextVal })
+      const pruned = pruneTargetFromMemberPolicies(id, input.kind, settings)
+      const nextSettings = await configStore.updateSettings({
+        [field]: nextVal,
+        ...pruned
+      })
       accessControl.updateSettings(nextSettings)
       await botBridge.closeRevokedScopedRequests()
       await configStore.appendAuditLog({
@@ -1655,7 +1614,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     activeRuntime = null
   }
   activeRuntime = await createWorkerRuntime(orca, testOverrides ?? undefined)
-  orca.log('[tuitui-bot] Worker activated (v0.2.0)')
+  orca.log(`[tuitui-bot] Worker activated (v${PLUGIN_VERSION})`)
 }
 
 export async function deactivate(): Promise<void> {

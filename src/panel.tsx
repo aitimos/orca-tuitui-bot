@@ -115,8 +115,9 @@ const credWsBaseUrlAtom = atom<string>(DEFAULT_WS_BASE_URL)
 const credHydratedAtom = atom<boolean>(false)
 
 // Step 3 quick Bot route atoms
-const quickBotNameAtom = atom<string>('Leader')
+const quickBotNameAtom = atom<string>('')
 const quickBotWebhookAtom = atom<string>('')
+const quickBotHydratedAtom = atom<boolean>(false)
 
 // Tab 2: People & Group directory search atoms
 const userSearchKeywordAtom = atom<string>('')
@@ -128,7 +129,6 @@ const robotGroupsLoadedAtom = atom<boolean>(false)
 
 const memberPickerGroupIdAtom = atom<string>('')
 const memberPickerListAtom = atom<GroupMemberItem[]>([])
-const memberManualInputAtom = atom<string>('')
 
 // Tab 3: Bot Routes & Bindings form atoms
 const routeNameAtom = atom<string>('')
@@ -228,8 +228,9 @@ function hydrateCredentialFields(snapshot: PluginStateSnapshot, force = false): 
 function applySnapshot(snapshot: PluginStateSnapshot): void {
   set(stateAtom, snapshot)
   hydrateCredentialFields(snapshot, false)
-  if (snapshot.settings.defaultBotName) {
+  if (!read(quickBotHydratedAtom) && snapshot.settings.defaultBotName) {
     set(quickBotNameAtom, snapshot.settings.defaultBotName)
+    set(quickBotHydratedAtom, true)
   }
   if (!read(bindingBotNameAtom)) {
     const fallback =
@@ -736,7 +737,6 @@ function renderAccessTab(snapshot: PluginStateSnapshot, busy: string | null) {
   const robotGroupsLoaded = read(robotGroupsLoadedAtom)
   const pickerGroupId = read(memberPickerGroupIdAtom)
   const pickerMembers = read(memberPickerListAtom)
-  const manualAccounts = read(memberManualInputAtom)
   const isOnline = snapshot.connectionStatus === 'connected'
 
   const doSearchUsers = () => {
@@ -1124,7 +1124,6 @@ function renderAccessTab(snapshot: PluginStateSnapshot, busy: string | null) {
                             disabled={busy !== null || !isOnline}
                             onPress={() => {
                               set(memberPickerGroupIdAtom, target.id)
-                              set(memberManualInputAtom, target.allowedMembers.join(', '))
                               void runAction(
                                 `load-members-${target.id}`,
                                 'access',
@@ -1206,7 +1205,6 @@ function renderAccessTab(snapshot: PluginStateSnapshot, busy: string | null) {
                                           }),
                                         (next) => {
                                           applySnapshot(next)
-                                          set(memberManualInputAtom, nextAccounts.join(', '))
                                         }
                                       )
                                     }}

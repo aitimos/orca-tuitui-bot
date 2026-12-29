@@ -87,11 +87,28 @@ describe('TuituiMcpServer (Streamable HTTP JSON-RPC 2.0)', () => {
       bridgeComplete: [] as unknown[]
     }
     let activityCount = 0
+    const toolTraces: string[] = []
 
     const deps: McpServerDeps = {
       isConnected: () => true,
       getSettings: async () => ({ ...settings }),
       listBindings: async () => bindings,
+      listAllowlistedTargets: async () => ({
+        accounts: [{ account: 'alice', name: '张三', role: 'admin' }],
+        groups: [{ groupId: 'grp_1', name: '核心群' }],
+        channels: []
+      }),
+      searchUsers: async ({ keyword, allowAnyTarget }) => {
+        const all = [
+          { account: 'alice', name: '张三', inAllowlist: true },
+          { account: 'stranger', name: '路人', inAllowlist: false }
+        ]
+        return all.filter(
+          (u) =>
+            (allowAnyTarget || u.inAllowlist) &&
+            (u.account.includes(keyword) || (u.name?.includes(keyword) ?? false))
+        )
+      },
       isTargetAllowed: async (kind, targetId) =>
         (kind === 'account' && targetId === 'alice') ||
         (kind === 'group' && targetId === 'grp_1') ||
@@ -99,6 +116,13 @@ describe('TuituiMcpServer (Streamable HTTP JSON-RPC 2.0)', () => {
       isSensitivePath: (filePath) => isSensitiveLocalPath(filePath),
       onActivity: () => {
         activityCount += 1
+      },
+      onToolStart: (toolName) => {
+        toolTraces.push(`start:${toolName}`)
+        return toolName
+      },
+      onToolFinish: (_trace, toolName, outcome) => {
+        toolTraces.push(`end:${toolName}:${outcome.ok}`)
       },
       onAudit: async () => {},
       sendMessage: async (p) => {
@@ -149,7 +173,7 @@ describe('TuituiMcpServer (Streamable HTTP JSON-RPC 2.0)', () => {
       })
       assert.equal(notifRes.status, 202)
 
-      // 3. tools/list -> all 13 tools
+      // 3. tools/list -> all 14 tools
       const listRes = await sendRawHttp({
         port: status.port,
         path: '/mcp',
@@ -157,10 +181,10 @@ describe('TuituiMcpServer (Streamable HTTP JSON-RPC 2.0)', () => {
       })
       assert.equal(listRes.status, 200)
       const listJson = listRes.json as { result: { tools: Array<{ name: string }> } }
-      assert.equal(listJson.result.tools.length, 13)
+      assert.equal(listJson.result.tools.length, 14)
       assert.equal(listJson.result.tools.length, MCP_TOOLS.length)
 
-      // 4. tuitui_list_bindings
+      // 4. tuitui_list_bindings returns bindings + allowlisted accounts/groups
       const bindRes = await sendRawHttp({
         port: status.port,
         path: '/mcp',
@@ -174,8 +198,48 @@ describe('TuituiMcpServer (Streamable HTTP JSON-RPC 2.0)', () => {
       assert.equal(bindRes.status, 200)
       const bindJson = bindRes.json as { result: { isError?: boolean; content: Array<{ text: string }> } }
       assert.equal(bindJson.result.isError, undefined)
-      const bindPayload = JSON.parse(bindJson.result.content[0].text) as { count: number }
+      const bindPayload = JSON.parse(bindJson.result.content[0].text) as {
+        count: number
+        allowlistedAccounts?: Array<{ account: string; name?: string }>
+        allowlistedGroups?: Array<{ groupId: string; name?: string }>
+      }
       assert.equal(bindPayload.count, 1)
+      assert.equal(bindPayload.allowlistedAccounts?.[0]?.account, 'alice')
+      assert.equal(bindPayload.allowlistedGroups?.[0]?.groupId, 'grp_1')
+
+      // 4b. tuitui_search_users restricts results to allowlist when mcpAllowAnyTarget=false
+      const searchOk = await sendRawHttp({
+        port: status.port,
+        path: '/mcp',
+        body: {
+          jsonrpc: '2.0',
+          id: 31,
+          method: 'tools/call',
+          params: { name: 'tuitui_search_users', arguments: { keyword: '张' } }
+        }
+      })
+      const searchOkPayload = JSON.parse(
+        (searchOk.json as { result: { content: Array<{ text: string }> } }).result.content[0].text
+      ) as { count: number; users: Array<{ account: string }> }
+      assert.equal(searchOkPayload.count, 1)
+      assert.equal(searchOkPayload.users[0]?.account, 'alice')
+
+      const searchBlocked = await sendRawHttp({
+        port: status.port,
+        path: '/mcp',
+        body: {
+          jsonrpc: '2.0',
+          id: 32,
+          method: 'tools/call',
+          params: { name: 'tuitui_search_users', arguments: { keyword: '路人' } }
+        }
+      })
+      const searchBlockedPayload = JSON.parse(
+        (searchBlocked.json as { result: { content: Array<{ text: string }> } }).result.content[0].text
+      ) as { count: number }
+      assert.equal(searchBlockedPayload.count, 0)
+      assert.ok(toolTraces.includes('start:tuitui_search_users'))
+      assert.ok(toolTraces.includes('end:tuitui_search_users:true'))
 
       // 5. tuitui_send_message: allowed target succeeds
       const sendOk = await sendRawHttp({

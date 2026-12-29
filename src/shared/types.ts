@@ -1,3 +1,5 @@
+export const PLUGIN_VERSION = '0.2.3'
+
 export type AccessMode = 'allowlist' | 'open'
 
 export type GroupReplyMode = 'in-place' | 'owner-dm'
@@ -235,15 +237,6 @@ export interface McpServerStatus {
   lastError?: string
 }
 
-export type SetupChecklistStatus = 'done' | 'pending' | 'warning' | 'error'
-
-export interface SetupChecklistItem {
-  id: string
-  title: string
-  status: SetupChecklistStatus
-  detail: string
-}
-
 export interface ShortcutSyncStatus {
   synced: boolean
   count: number
@@ -311,11 +304,8 @@ export interface PluginStateSnapshot {
   mcpLastSeenAt?: number
   discoveredTargets: DiscoveredTarget[]
   allowedTargets: AllowedTargetSummary[]
-  groupMemberChatIdsResolved: string[]
-  groupMemberAllowlistResolved: Record<string, string[]>
   mcpServer: McpServerStatus
   shortcutSync: ShortcutSyncStatus
-  checklist: SetupChecklistItem[]
   auditLogs: AuditLogEntry[]
 }
 

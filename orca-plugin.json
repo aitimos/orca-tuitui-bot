@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "tuitui-bot",
   "name": "Tuitui Bot",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Lightweight Tuitui (推推) message bridge for Orca Bots over persistent WebSocket plus a built-in local Tuitui MCP server. No workspace or terminal access required.",
   "author": {
     "name": "aitimos",

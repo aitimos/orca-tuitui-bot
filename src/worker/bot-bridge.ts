@@ -63,6 +63,7 @@ export interface PendingBotRequest {
   createdAt: number
   timedOut: boolean
   completed: boolean
+  settling?: boolean
   timer: ReturnType<typeof setTimeout> | null
   agentContext?: TuituiAgentEventContext
 }
@@ -144,6 +145,8 @@ export interface BridgeProgressParams {
   request_id: string
   text: string
   stage?: string
+  /** When true, only reports progress to Tuitui's native Agent activity timeline without sending a chat message. */
+  silent?: boolean
 }
 
 export interface BridgeCompleteParams {
@@ -740,16 +743,21 @@ export class OrcaBotBridge {
     const secrets = await this.configStore.getAllDynamicSecrets()
     const safeText = redactSecrets(params.text.trim(), secrets)
     const stagePart = params.stage?.trim() ? ` · ${params.stage.trim()}` : ''
-    const header = pending.ownerDm
-      ? `⏳ [${pending.botName}${stagePart} · 来自 ${pending.chatName}] `
-      : `⏳ [${pending.botName}${stagePart}] `
-    const formatted = `${header}${safeText}`
 
-    await this.deliverTextForRequest(pending, formatted)
+    if (!params.silent) {
+      const header = pending.ownerDm
+        ? `⏳ [${pending.botName}${stagePart} · 来自 ${pending.chatName}] `
+        : `⏳ [${pending.botName}${stagePart}] `
+      const formatted = `${header}${safeText}`
+      await this.deliverTextForRequest(pending, formatted)
+    }
 
     if (settings.enableAgentReport && !pending.ownerDm) {
+      const thinkingText = params.stage?.trim()
+        ? `[${params.stage.trim()}] ${safeText}`
+        : safeText
       this.reportAgentEventSafe(pending, 'llm_output', {
-        thinking: truncateText(safeText, 500, 'head').text
+        thinking: truncateText(thinkingText, 500, 'head').text
       })
     }
 
@@ -763,6 +771,9 @@ export class OrcaBotBridge {
     if (!pending) {
       throw new Error(`Unknown or expired request_id: ${params.request_id}`)
     }
+    if (pending.settling) {
+      throw new Error(`Request is already being finalized: ${params.request_id}`)
+    }
 
     const settings = await this.configStore.getSettings()
     const refusal = this.scopedAccessRefusal(pending, settings)
@@ -772,11 +783,6 @@ export class OrcaBotBridge {
     }
 
     const wasTimedOut = pending.timedOut
-    this.clearRequestTimer(pending)
-    pending.completed = true
-    this.pendingRequests.delete(params.request_id)
-    this.emitPendingCount()
-
     const secrets = await this.configStore.getAllDynamicSecrets()
     const safeAnswer = redactSecrets(params.answer.trim(), secrets)
 
@@ -792,10 +798,21 @@ export class OrcaBotBridge {
 
     const filename = `${sanitizeFilenameSegment(pending.botName)}-reply.md`
 
-    await this.deliverMarkdownForRequest(pending, deliveredText, {
-      filename,
-      referenceMessageId: wasTimedOut || pending.ownerDm ? undefined : pending.sourceMessageId
-    })
+    pending.settling = true
+    try {
+      await this.deliverMarkdownForRequest(pending, deliveredText, {
+        filename,
+        referenceMessageId: wasTimedOut || pending.ownerDm ? undefined : pending.sourceMessageId
+      })
+    } catch (err) {
+      pending.settling = false
+      throw err
+    }
+
+    this.clearRequestTimer(pending)
+    pending.completed = true
+    this.pendingRequests.delete(params.request_id)
+    this.emitPendingCount()
 
     if (!pending.ownerDm) {
       await this.flipEmojiDone(pending)
@@ -836,6 +853,9 @@ export class OrcaBotBridge {
     if (!pending) {
       throw new Error(`Unknown or expired request_id: ${params.request_id}`)
     }
+    if (pending.settling) {
+      throw new Error(`Request is already being finalized: ${params.request_id}`)
+    }
 
     const settings = await this.configStore.getSettings()
     const refusal = this.scopedAccessRefusal(pending, settings)
@@ -845,11 +865,6 @@ export class OrcaBotBridge {
     }
 
     const wasTimedOut = pending.timedOut
-    this.clearRequestTimer(pending)
-    pending.completed = true
-    this.pendingRequests.delete(params.request_id)
-    this.emitPendingCount()
-
     const secrets = await this.configStore.getAllDynamicSecrets()
     const safeErr = sanitizeBridgeError(params.error, secrets)
     const originTag = pending.ownerDm ? ` · 来自 ${pending.chatName}` : ''
@@ -858,10 +873,21 @@ export class OrcaBotBridge {
       : `❌ [${pending.botName}${originTag}]`
     const message = `${prefix} 处理失败：${safeErr}`
 
-    await this.deliverMarkdownForRequest(pending, message, {
-      filename: `${sanitizeFilenameSegment(pending.botName)}-error.log`,
-      referenceMessageId: wasTimedOut || pending.ownerDm ? undefined : pending.sourceMessageId
-    })
+    pending.settling = true
+    try {
+      await this.deliverMarkdownForRequest(pending, message, {
+        filename: `${sanitizeFilenameSegment(pending.botName)}-error.log`,
+        referenceMessageId: wasTimedOut || pending.ownerDm ? undefined : pending.sourceMessageId
+      })
+    } catch (err) {
+      pending.settling = false
+      throw err
+    }
+
+    this.clearRequestTimer(pending)
+    pending.completed = true
+    this.pendingRequests.delete(params.request_id)
+    this.emitPendingCount()
 
     if (!pending.ownerDm) {
       await this.clearPendingEmoji(pending)
@@ -1743,6 +1769,127 @@ export class OrcaBotBridge {
       return
     }
     throw new Error(`Unsupported delivery target (${pending.kind})`)
+  }
+
+  /**
+   * Reports an MCP tool invocation (`before_tool_call` / `after_tool_call`) to Tuitui's
+   * native Agent execution detail panel when an active non-owner-dm request is in flight.
+   */
+  reportMcpToolStart(
+    toolName: string,
+    args: Record<string, unknown>
+  ): { requestId: string; toolCallId: string } | null {
+    if (
+      toolName === 'tuitui_bridge_complete' ||
+      toolName === 'tuitui_bridge_fail' ||
+      toolName === 'tuitui_bridge_report_progress'
+    ) {
+      return null
+    }
+    const pending = this.findActiveReportableRequest(args)
+    if (!pending) return null
+
+    const client = this.tuituiManager.getClient()
+    if (!client?.agent?.report?.before_tool_call) return null
+    const ctx = pending.agentContext ?? this.buildAgentContext(pending)
+    if (!ctx) return null
+    pending.agentContext = ctx
+
+    const toolCallId = `tc_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`
+    const safeParams = this.sanitizeToolPayload(args)
+    try {
+      client.agent.report.before_tool_call(ctx, {
+        toolCallId,
+        toolName,
+        params: safeParams as Record<string, unknown>
+      })
+      return { requestId: pending.requestId, toolCallId }
+    } catch (err) {
+      const msg = sanitizeBridgeError(err, this.configStore.getCachedDynamicSecrets())
+      this.log(`[bot-bridge] Tuitui agent report (before_tool_call) failed: ${msg}`)
+      return null
+    }
+  }
+
+  reportMcpToolEnd(
+    trace: { requestId: string; toolCallId: string } | null,
+    toolName: string,
+    outcome: { ok: boolean; result?: unknown; error?: string }
+  ): void {
+    if (!trace) return
+    const pending = this.pendingRequests.get(trace.requestId)
+    if (!pending || pending.ownerDm) return
+
+    const client = this.tuituiManager.getClient()
+    if (!client?.agent?.report?.after_tool_call) return
+    const ctx = pending.agentContext
+    if (!ctx) return
+
+    const resultPayload = outcome.ok
+      ? this.sanitizeToolPayload(outcome.result ?? { ok: true })
+      : {
+          ok: false,
+          error: sanitizeBridgeError(
+            outcome.error ?? 'Tool execution failed',
+            this.configStore.getCachedDynamicSecrets()
+          )
+        }
+
+    try {
+      client.agent.report.after_tool_call(ctx, {
+        toolCallId: trace.toolCallId,
+        toolName,
+        result: resultPayload
+      })
+    } catch (err) {
+      const msg = sanitizeBridgeError(err, this.configStore.getCachedDynamicSecrets())
+      this.log(`[bot-bridge] Tuitui agent report (after_tool_call) failed: ${msg}`)
+    }
+  }
+
+  private findActiveReportableRequest(args: Record<string, unknown>): PendingBotRequest | undefined {
+    const reqId = typeof args['request_id'] === 'string' ? args['request_id'].trim() : ''
+    if (reqId) {
+      const direct = this.pendingRequests.get(reqId)
+      return direct && !direct.ownerDm && !direct.completed && direct.agentContext
+        ? direct
+        : undefined
+    }
+
+    const convKey =
+      typeof args['conversation_key'] === 'string' ? args['conversation_key'].trim() : ''
+    let best: PendingBotRequest | undefined
+    for (const req of this.pendingRequests.values()) {
+      if (
+        req.completed ||
+        req.ownerDm ||
+        req.memberRevoked ||
+        req.unlistedRevoked ||
+        !req.agentContext
+      ) {
+        continue
+      }
+      if (convKey && req.conversationKey !== convKey) continue
+      if (!best || req.createdAt > best.createdAt) {
+        best = req
+      }
+    }
+    return best
+  }
+
+  private sanitizeToolPayload(value: unknown): unknown {
+    const secrets = this.configStore.getCachedDynamicSecrets()
+    try {
+      const json = JSON.stringify(value)
+      if (!json) return {}
+      const redacted = redactSecrets(json, secrets)
+      if (redacted.length <= 1200) {
+        return JSON.parse(redacted) as unknown
+      }
+      return { preview: truncateText(redacted, 1000, 'head').text }
+    } catch {
+      return { summary: truncateText(redactSecrets(String(value), secrets), 400, 'head').text }
+    }
   }
 
   private buildAgentContext(pending: PendingBotRequest): TuituiAgentEventContext | undefined {

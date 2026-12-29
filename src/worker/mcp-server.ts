@@ -1,12 +1,17 @@
 import { randomUUID } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo, Socket } from 'node:net'
-import type { ConversationBinding, McpServerStatus, PluginSettings } from '../shared/types.js'
+import {
+  PLUGIN_VERSION,
+  type ConversationBinding,
+  type McpServerStatus,
+  type PluginSettings
+} from '../shared/types.js'
 
 export const DEFAULT_MCP_PORT = 19471
 export const MCP_PROTOCOL_VERSION = '2025-03-26'
 export const MCP_SERVER_NAME = 'orca-tuitui-bot'
-export const MCP_SERVER_VERSION = '0.2.2'
+export const MCP_SERVER_VERSION = PLUGIN_VERSION
 
 const LOOPBACK_HOST = '127.0.0.1'
 const MAX_BODY_BYTES = 2 * 1024 * 1024 // 2 MiB
@@ -41,6 +46,15 @@ export interface McpServerDeps {
   isConnected(): boolean
   getSettings(): Promise<PluginSettings>
   listBindings(): Promise<ConversationBinding[]>
+  listAllowlistedTargets?: () => Promise<{
+    accounts: Array<{ account: string; name?: string; role: 'admin' | 'operator' }>
+    groups: Array<{ groupId: string; name?: string }>
+    channels: Array<{ targetId: string; teamId?: string; name?: string }>
+  }>
+  searchUsers?: (params: {
+    keyword: string
+    allowAnyTarget: boolean
+  }) => Promise<Array<{ account: string; name?: string; dept?: string; inAllowlist: boolean }>>
   isTargetAllowed(
     kind: 'account' | 'group' | 'channel' | 'team',
     targetId: string,
@@ -48,6 +62,12 @@ export interface McpServerDeps {
   ): Promise<boolean>
   isSensitivePath(filePath: string): boolean
   onActivity?: () => void
+  onToolStart?: (toolName: string, args: Record<string, unknown>) => unknown
+  onToolFinish?: (
+    trace: unknown,
+    toolName: string,
+    outcome: { ok: boolean; result?: unknown; error?: string }
+  ) => void
   onAudit(
     summary: string,
     detail?: string,
@@ -94,6 +114,7 @@ export interface McpServerDeps {
     request_id: string
     text: string
     stage?: string
+    silent?: boolean
   }): Promise<unknown>
   bridgeComplete(params: {
     request_id: string
@@ -120,14 +141,31 @@ export interface McpServerDeps {
 }
 
 export const MCP_TOOLS: readonly McpToolDefinition[] = [
-  // General Tuitui Tools (7)
+  // General Tuitui Tools (8)
   {
     name: 'tuitui_list_bindings',
     description:
-      'List all configured Tuitui conversation bindings (direct chats, groups, and Teams channels) and current connection state.',
+      'List all configured Tuitui conversation bindings as well as allowlisted accounts (with real names), allowlisted groups, and allowlisted Teams channels that this bot is permitted to message proactively.',
     inputSchema: {
       type: 'object',
       properties: {},
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'tuitui_search_users',
+    description:
+      'Look up Tuitui user accounts by name or account keyword. When mcpAllowAnyTarget is disabled (default), results are strictly restricted to allowlisted accounts so the bot cannot enumerate or message arbitrary directory contacts.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        keyword: {
+          type: 'string',
+          minLength: 1,
+          description: 'Name or account keyword to search for.'
+        }
+      },
+      required: ['keyword'],
       additionalProperties: false
     }
   },
@@ -327,6 +365,11 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         stage: {
           type: 'string',
           description: 'Optional short stage label (e.g. planning, running, verifying).'
+        },
+        silent: {
+          type: 'boolean',
+          description:
+            'When true, only updates Tuitui native Agent execution timeline without posting an extra chat message.'
         }
       },
       required: ['request_id', 'text'],
@@ -581,6 +624,15 @@ function requireEnum<T extends string>(
     )
   }
   return value as T
+}
+
+function optionalBoolean(args: Record<string, unknown>, field: string): boolean | undefined {
+  const value = args[field]
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'boolean') {
+    throw new ToolArgumentError(`Parameter "${field}" must be a boolean`)
+  }
+  return value
 }
 
 function optionalPositiveInt(
@@ -1272,13 +1324,16 @@ export class TuituiMcpServer {
     toolName: string,
     args: Record<string, unknown>
   ): Promise<McpToolCallResult> {
+    const trace = this.deps.onToolStart?.(toolName, args)
     try {
       const result = await this.invokeToolHandler(toolName, args)
+      this.deps.onToolFinish?.(trace, toolName, { ok: true, result })
       return {
         content: [{ type: 'text', text: safeJsonStringify(result ?? { ok: true }) }]
       }
     } catch (err) {
       const message = formatErrorMessage(err)
+      this.deps.onToolFinish?.(trace, toolName, { ok: false, error: message })
       const level =
         err instanceof ToolAccessError ||
         err instanceof ToolArgumentError ||
@@ -1299,7 +1354,11 @@ export class TuituiMcpServer {
   ): Promise<unknown> {
     switch (toolName) {
       case 'tuitui_list_bindings': {
-        const bindings = await this.deps.listBindings()
+        const [bindings, settings, allowlisted] = await Promise.all([
+          this.deps.listBindings(),
+          this.deps.getSettings(),
+          this.deps.listAllowlistedTargets?.()
+        ])
         await this.safeAudit(
           'MCP tool: tuitui_list_bindings',
           `count=${bindings.length}`,
@@ -1307,8 +1366,41 @@ export class TuituiMcpServer {
         )
         return {
           connected: this.deps.isConnected(),
+          allowAnyTarget: settings.mcpAllowAnyTarget,
           count: bindings.length,
-          bindings
+          bindings,
+          ...(allowlisted
+            ? {
+                allowlistedAccounts: allowlisted.accounts,
+                allowlistedGroups: allowlisted.groups,
+                allowlistedChannels: allowlisted.channels
+              }
+            : {})
+        }
+      }
+
+      case 'tuitui_search_users': {
+        const keyword = requireNonEmptyString(args, 'keyword')
+        const settings = await this.deps.getSettings()
+        this.enabled = settings.enableMcpServer
+        this.allowAnyTarget = settings.mcpAllowAnyTarget
+        this.ensureConnected()
+
+        const users = this.deps.searchUsers
+          ? await this.deps.searchUsers({
+              keyword,
+              allowAnyTarget: settings.mcpAllowAnyTarget
+            })
+          : []
+        await this.safeAudit(
+          'MCP tool: tuitui_search_users',
+          `hits=${users.length}`,
+          'info'
+        )
+        return {
+          allowAnyTarget: settings.mcpAllowAnyTarget,
+          count: users.length,
+          users
         }
       }
 
@@ -1454,17 +1546,19 @@ export class TuituiMcpServer {
         const request_id = requireNonEmptyString(args, 'request_id')
         const text = requireNonEmptyString(args, 'text')
         const stage = optionalString(args, 'stage')
+        const silent = optionalBoolean(args, 'silent')
 
         this.ensureConnected()
 
         const result = await this.deps.bridgeReportProgress({
           request_id,
           text,
-          ...(stage !== undefined ? { stage } : {})
+          ...(stage !== undefined ? { stage } : {}),
+          ...(silent !== undefined ? { silent } : {})
         })
         await this.safeAudit(
           'MCP tool: tuitui_bridge_report_progress',
-          `request_id=${request_id}${stage ? ` stage=${stage}` : ''}`,
+          `request_id=${request_id}${stage ? ` stage=${stage}` : ''}${silent ? ' silent=true' : ''}`,
           'info'
         )
         return result

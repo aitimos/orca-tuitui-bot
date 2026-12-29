@@ -293,6 +293,21 @@ describe('Worker v0.2.0 mountWorker integration (4 minimal capabilities)', () =>
         name: '王五'
       })
 
+      // 5b. Removing a group from allowlist also prunes its stale member policies (no silent resurrection)
+      await w.request('tuitui.setGroupMemberAccess', { targetId: 'grp_alpha', enabled: true })
+      await w.request('tuitui.removeAllowedTarget', { kind: 'group', id: 'grp_alpha' })
+      await w.request('tuitui.setGroupAllowlist', {
+        groupId: 'grp_alpha',
+        name: '核心架构群',
+        enabled: true
+      })
+      const snapReadded = (await w.request('tuitui.getState')) as {
+        allowedTargets: Array<{ targetId: string; allowAllMembers: boolean; allowedMemberCount: number }>
+      }
+      const readdedGrp = snapReadded.allowedTargets.find((t) => t.targetId === 'grp_alpha')
+      assert.equal(readdedGrp?.allowAllMembers, false)
+      assert.equal(readdedGrp?.allowedMemberCount, 0)
+
       // 6. Export diagnostics: zero secrets, zero raw appId, zero account/group IDs or cached names
       const diag = await w.request('tuitui.exportDiagnostics')
       const diagStr = JSON.stringify(diag)

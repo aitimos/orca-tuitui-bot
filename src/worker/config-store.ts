@@ -540,6 +540,29 @@ export class ConfigStore {
     return next
   }
 
+  /**
+   * Resolves the effective Orca Bot route name for a conversation:
+   * 1) Enabled explicit conversation binding
+   * 2) Enabled `settings.defaultBotName`
+   * 3) The sole enabled route when exactly one route is enabled
+   */
+  async resolveDefaultBotName(
+    boundBotName: string | undefined,
+    settings: Pick<PluginSettings, 'defaultBotName'>
+  ): Promise<string | null> {
+    if (boundBotName?.trim()) {
+      const route = await this.getBotRouteMeta(boundBotName)
+      if (route?.enabled) return route.name
+    }
+    if (settings.defaultBotName.trim()) {
+      const route = await this.getBotRouteMeta(settings.defaultBotName)
+      if (route?.enabled) return route.name
+    }
+    const routes = await this.listBotRoutes()
+    const enabled = routes.filter((r) => r.enabled)
+    return enabled.length === 1 ? enabled[0].name : null
+  }
+
   // ---------------------------------------------------------------------------
   // Persisted Conversations & Private Reply Handles
   // ---------------------------------------------------------------------------
