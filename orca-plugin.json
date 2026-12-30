@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "tuitui-bot",
   "name": "Tuitui Bot (Unofficial)",
-  "version": "0.2.9",
+  "version": "0.2.10",
   "description": "Unofficial community plugin bridging Tuitui (推推) with Orca Bots over persistent WebSocket plus a built-in local Tuitui MCP server. Not affiliated with or endorsed by Qihoo 360 or Tuitui. No workspace or terminal access required.",
   "author": {
     "name": "aitimos",
@@ -188,20 +188,13 @@
         "default": false
       },
       {
-        "key": "allowGroupManagement",
-        "type": "boolean",
-        "title": "Allow Group Creation & Member Invites (Admin Card Approval)",
-        "description": "Opt-in: enable tuitui_create_group / tuitui_add_group_members MCP tools (always requires an Admin to click Confirm on a private DM card) and allow directory user lookup for selecting colleagues.",
-        "default": false
-      },
-      {
         "key": "recentGroupContextLimit",
         "type": "integer",
         "title": "Incremental Group Context Limit",
-        "description": "Maximum number of new (delta) group messages injected into [REFERENCE_CONTEXT] since the previous @bot turn (default 10; 0 to disable). Older history remains searchable on demand via MCP.",
-        "default": 10,
+        "description": "Maximum number of new (delta) group messages injected into [REFERENCE_CONTEXT] since the previous @bot turn (default 50; 0 to disable). Older history remains searchable on demand via MCP.",
+        "default": 50,
         "minimum": 0,
-        "maximum": 50
+        "maximum": 100
       },
       {
         "key": "botRequestTimeoutSec",

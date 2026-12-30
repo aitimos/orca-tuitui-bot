@@ -70,7 +70,7 @@ orca automations create \
 
 - **Orca Bot Bridge 工具（6 个）**：`tuitui_bridge_report_progress`、`tuitui_bridge_complete`、`tuitui_bridge_fail`、`tuitui_bridge_ask`、`tuitui_bridge_notify`、`tuitui_bridge_send_file`
 - **通用推推工具（10 个）**：`tuitui_list_bindings`、`tuitui_search_users`、`tuitui_send_message`、`tuitui_get_chat_history`、`tuitui_search_chat_history`、`tuitui_get_file_url`、`tuitui_send_teams_post`、`tuitui_get_teams_post_chain`、`tuitui_filespace_list`、`tuitui_filespace_upload`
-- **群管理审批工具（2 个，默认关闭）**：`tuitui_create_group`、`tuitui_add_group_members`（需在面板开启 `allowGroupManagement`，且每次建群/拉人均强制向 Admin 私聊发送确认卡片，点击确认后才执行）
+- **群管理工具（2 个）**：`tuitui_create_group`、`tuitui_add_group_members`（直接调用推推接口建群与拉人，无本地人数、频控或审批限制）
 
 ### 安全边界与本地文件读取范围
 

@@ -33,7 +33,6 @@ import {
   type McpToolTrace
 } from './bot-bridge.js'
 import { CommandRouter } from './command-router.js'
-import { GroupApprovalManager } from './group-approval.js'
 import { renderMessageText } from './context-builder.js'
 import {
   appendAllowlistEntry,
@@ -76,7 +75,6 @@ export interface WorkerRuntime {
   readonly botBridge: OrcaBotBridge
   readonly teamsHandler: TeamsPostHandler
   readonly commandRouter: CommandRouter
-  readonly groupApproval: GroupApprovalManager
   readonly mcpServer: TuituiMcpServer
   buildStateSnapshot(): Promise<PluginStateSnapshot>
   broadcastState(): Promise<PluginStateSnapshot>
@@ -268,16 +266,6 @@ export async function createWorkerRuntime(
     }
   })
 
-  const groupApproval = new GroupApprovalManager({
-    configStore,
-    tuituiManager,
-    onStateChanged: () => {
-      if (!disposed) {
-        void broadcastStateRef().catch(() => {})
-      }
-    }
-  })
-
   commandRouter = new CommandRouter({
     orca,
     configStore,
@@ -285,8 +273,6 @@ export async function createWorkerRuntime(
     pairingManager,
     tuituiManager,
     botBridge,
-    onGroupApprovalAction: (payload, actor, callbackContext) =>
-      groupApproval.handleApprovalAction(payload, actor, callbackContext),
     onStateChanged: () => {
       if (!disposed) {
         void broadcastStateRef().catch(() => {})
@@ -388,7 +374,7 @@ export async function createWorkerRuntime(
         }))
       return { accounts, groups, channels }
     },
-    searchUsers: async ({ keyword, allowDirectorySearch }) => {
+    searchUsers: async ({ keyword, allowAnyTarget }) => {
       const [settings, cache] = await Promise.all([
         configStore.getSettings(),
         configStore.getDirectoryCache()
@@ -429,7 +415,7 @@ export async function createWorkerRuntime(
         }
       }
 
-      // 2. Query live Tuitui directory; strictly filter to allowlisted accounts unless directory search is enabled
+      // 2. Query live Tuitui directory; strictly filter to allowlisted accounts unless allowAnyTarget is enabled
       const client = tuituiManager.getClient()
       if (client?.user?.search) {
         const rawList = await client.user.search(keyword)
@@ -439,7 +425,7 @@ export async function createWorkerRuntime(
           if (!parsed) continue
           const lower = parsed.account.toLowerCase()
           const inAllowlist = allowedSet.has(lower)
-          if (!allowDirectorySearch && !inAllowlist) continue
+          if (!allowAnyTarget && !inAllowlist) continue
           if (parsed.name && inAllowlist) {
             nameUpdates[lower] = parsed.name
           }
@@ -670,8 +656,68 @@ export async function createWorkerRuntime(
     bridgeAsk: (params) => botBridge.handleAsk(params),
     bridgeNotify: (params) => botBridge.handleNotify(params),
     bridgeSendFile: (params) => botBridge.handleSendFile(params),
-    requestCreateGroup: (params) => groupApproval.requestCreateGroup(params),
-    requestAddGroupMembers: (params) => groupApproval.requestAddGroupMembers(params)
+    createGroup: async ({ name, owner, members }) => {
+      const client = requireConnectedClient()
+      if (!client.group?.create) {
+        throw new Error('Tuitui client group.create is unavailable')
+      }
+      const cleanName = name.trim()
+      const seen = new Set<string>()
+      const cleanMembers: string[] = []
+      for (const raw of members) {
+        const trimmed = raw.trim()
+        if (!trimmed) continue
+        const lower = trimmed.toLowerCase()
+        if (seen.has(lower)) continue
+        seen.add(lower)
+        cleanMembers.push(trimmed)
+      }
+      const settings = await configStore.getSettings()
+      const resolvedOwner =
+        owner?.trim() || parseAccessList(settings.adminAccounts)[0] || cleanMembers[0]
+      const created = await client.group.create({
+        name: cleanName,
+        owner: resolvedOwner,
+        members: cleanMembers
+      })
+      const groupId = String(created.group_id).trim()
+      if (groupId) {
+        await configStore
+          .rememberDirectoryNames({ groups: { [groupId]: cleanName } })
+          .catch(() => {})
+      }
+      return {
+        ok: true,
+        group_id: groupId,
+        name: cleanName,
+        owner: resolvedOwner,
+        members: cleanMembers
+      }
+    },
+    addGroupMembers: async ({ groupId, members }) => {
+      const client = requireConnectedClient()
+      if (!client.group?.memberAdd) {
+        throw new Error('Tuitui client group.memberAdd is unavailable')
+      }
+      const cleanGroupId = groupId.trim()
+      const seen = new Set<string>()
+      const cleanMembers: string[] = []
+      for (const raw of members) {
+        const trimmed = raw.trim()
+        if (!trimmed) continue
+        const lower = trimmed.toLowerCase()
+        if (seen.has(lower)) continue
+        seen.add(lower)
+        cleanMembers.push(trimmed)
+      }
+      const res = await client.group.memberAdd(cleanGroupId, cleanMembers)
+      return {
+        ok: true,
+        group_id: cleanGroupId,
+        members: cleanMembers,
+        response: res
+      }
+    }
   })
 
   // ---------------------------------------------------------------------------
@@ -1112,7 +1158,6 @@ export async function createWorkerRuntime(
       const nextSettings = await configStore.updateSettings({ groupReplyMode: mode })
       accessControl.updateSettings(nextSettings)
       await botBridge.closeRevokedScopedRequests()
-      await groupApproval.reconcileWithSettings(nextSettings)
       await configStore.appendAuditLog({
         level: 'info',
         category: 'auth',
@@ -1208,22 +1253,6 @@ export async function createWorkerRuntime(
         level: 'info',
         category: 'auth',
         message: `${enabled ? 'Enabled' : 'Disabled'} Owner one-off @bot in unlisted groups/channels`
-      })
-      return broadcastState()
-    })
-  )
-
-  disposables.push(
-    orca.panels.handle('tuitui.setGroupManagement', async (input) => {
-      const enabled = Boolean(input?.enabled)
-      const nextSettings = await configStore.updateSettings({
-        allowGroupManagement: enabled
-      })
-      await groupApproval.reconcileWithSettings(nextSettings)
-      await configStore.appendAuditLog({
-        level: 'info',
-        category: 'auth',
-        message: `${enabled ? 'Enabled' : 'Disabled'} group creation & member invite tools (Admin card approval)`
       })
       return broadcastState()
     })
@@ -1390,7 +1419,6 @@ export async function createWorkerRuntime(
       const nextSettings = await configStore.updateSettings({ [field]: nextValue })
       accessControl.updateSettings(nextSettings)
       await botBridge.closeRevokedScopedRequests()
-      await groupApproval.reconcileWithSettings(nextSettings)
       await configStore.appendAuditLog({
         level: 'info',
         category: 'auth',
@@ -1424,7 +1452,6 @@ export async function createWorkerRuntime(
       accessControl.updateSettings(nextSettings)
       if (!input.enabled) {
         await botBridge.closeRevokedScopedRequests()
-        await groupApproval.reconcileWithSettings(nextSettings)
       }
       await configStore.appendAuditLog({
         level: 'info',
@@ -1451,7 +1478,6 @@ export async function createWorkerRuntime(
       })
       accessControl.updateSettings(nextSettings)
       await botBridge.closeRevokedScopedRequests()
-      await groupApproval.reconcileWithSettings(nextSettings)
       await configStore.appendAuditLog({
         level: 'info',
         category: 'auth',
@@ -1654,7 +1680,6 @@ export async function createWorkerRuntime(
         const nextSettings = await configStore.getSettings()
         accessControl.updateSettings(nextSettings)
         await botBridge.closeRevokedScopedRequests()
-        await groupApproval.reconcileWithSettings(nextSettings)
         if (
           !change?.key ||
           change.key === 'enableMcpServer' ||
@@ -1713,7 +1738,6 @@ export async function createWorkerRuntime(
     disposables.length = 0
 
     commandRouter.dispose()
-    groupApproval.dispose()
     botBridge.dispose()
 
     await Promise.allSettled([tuituiManager.disconnect(), mcpServer.stop()])
@@ -1727,7 +1751,6 @@ export async function createWorkerRuntime(
     botBridge,
     teamsHandler,
     commandRouter,
-    groupApproval,
     mcpServer,
     buildStateSnapshot,
     broadcastState,

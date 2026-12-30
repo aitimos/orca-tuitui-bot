@@ -105,7 +105,7 @@ describe('Tuitui Bot panel v0.2.1 (src/panel.tsx)', () => {
 
     const diagnosticsBundle: DiagnosticsBundle = {
       exportedAt: 1_700_000_001_000,
-      pluginVersion: '0.2.9',
+      pluginVersion: '0.2.10',
       connectionStatus: 'connected',
       hasAppId: true,
       hasAppSecret: true,
@@ -115,7 +115,6 @@ describe('Tuitui Bot panel v0.2.1 (src/panel.tsx)', () => {
       accessMode: 'allowlist',
       groupReplyMode: 'in-place',
       allowOwnerInUnlistedGroups: false,
-      allowGroupManagement: false,
       adminCount: 1,
       allowedAccountCount: 1,
       allowedGroupCount: 1,

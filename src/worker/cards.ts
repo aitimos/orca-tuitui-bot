@@ -13,8 +13,7 @@ import { redactSecrets, stripAnsi, truncateText } from './redact.js'
 const VALID_ACTION_TYPES = new Set<InteractiveCardActionType>([
   'bot_choice',
   'bind_bot',
-  'self_check',
-  'group_approve'
+  'self_check'
 ])
 
 const ACTION_ALIAS_MAP: Readonly<Record<string, InteractiveCardActionType>> = {
@@ -35,26 +34,6 @@ export interface BotDecisionCardOptions {
 export interface SelfCheckCardOptions {
   probeId: string
   latencyMs?: number
-}
-
-export interface GroupApprovalMemberDisplay {
-  account: string
-  name?: string
-  dept?: string
-  inAllowlist: boolean
-}
-
-export interface GroupApprovalCardOptions {
-  approvalId: string
-  action: 'create' | 'add_members'
-  groupName: string
-  groupId?: string
-  owner?: GroupApprovalMemberDisplay
-  members: readonly GroupApprovalMemberDisplay[]
-  reason?: string
-  expiresInSec: number
-  wholeGroupReadOnlyWarning?: boolean
-  dynamicSecrets?: readonly string[]
 }
 
 function nowSec(): number {
@@ -340,113 +319,6 @@ export function buildSelfCheckCard(
     footer: [
       {
         text: `Probe: ${opts.probeId}`,
-        ts: nowSec()
-      }
-    ]
-  }
-}
-
-/**
- * Admin-only interactive approval card for `tuitui_create_group` and `tuitui_add_group_members`.
- */
-export function buildGroupApprovalCard(
-  opts: GroupApprovalCardOptions
-): TuituiOutboundInteractiveMessage {
-  const isCreate = opts.action === 'create'
-  const safeGroupName =
-    cleanCardText(opts.groupName, 100, 'head', opts.dynamicSecrets) || opts.groupId || '未命名群聊'
-  const safeReason = cleanCardText(opts.reason, 300, 'head', opts.dynamicSecrets)
-
-  const formatMember = (m: GroupApprovalMemberDisplay): string => {
-    const safeAcct = cleanCardText(m.account, 80, 'head', opts.dynamicSecrets)
-    const safeName = cleanCardText(m.name, 60, 'head', opts.dynamicSecrets)
-    const safeDept = cleanCardText(m.dept, 80, 'head', opts.dynamicSecrets)
-    const identity = safeName && safeName !== safeAcct ? `${safeName} (${safeAcct})` : safeAcct
-    const deptPart = safeDept ? ` · ${safeDept}` : ''
-    const badge = m.inAllowlist ? '[白名单]' : '[白名单外]'
-    return `- ${identity}${deptPart} ${badge}`
-  }
-
-  const lines: string[] = []
-  if (isCreate) {
-    lines.push(`**群名称**：${safeGroupName}`)
-    if (opts.owner) {
-      const ownerLine = formatMember(opts.owner).replace(/^- /, '')
-      lines.push(`**群主**：${ownerLine}`)
-    }
-  } else {
-    lines.push(`**目标群**：${safeGroupName}${opts.groupId ? ` (\`${opts.groupId}\`)` : ''}`)
-  }
-
-  const externalCount = opts.members.filter((m) => !m.inAllowlist).length
-  lines.push(
-    `**${isCreate ? '初始成员' : '待拉入成员'}**（共 ${opts.members.length} 人${externalCount > 0 ? `，含 ${externalCount} 名白名单外同事` : '，全部在白名单内'}）：`
-  )
-  for (const member of opts.members) {
-    lines.push(formatMember(member))
-  }
-
-  if (safeReason) {
-    lines.push('', `**备注**：${safeReason}`)
-  }
-
-  if (!isCreate && opts.wholeGroupReadOnlyWarning) {
-    lines.push(
-      '',
-      '⚠️ **安全提醒**：该群已开启「全员只读 `@bot`」，新拉入的成员进群后将自动获得本群只读提问权限。'
-    )
-  }
-
-  if (isCreate) {
-    lines.push('', 'ℹ️ 建群成功后**不会**自动加入白名单，如需机器人服务请后续在面板手动授权。')
-  }
-
-  const ttlMin = Math.max(1, Math.round(opts.expiresInSec / 60))
-  const headText = isCreate ? '👥 建群审批确认' : '➕ 群聊拉人审批确认'
-  const confirmText = isCreate ? '确认建群' : '确认拉人'
-
-  return {
-    summary: `[Orca] ${isCreate ? '建群审批' : '拉人审批'}：${safeGroupName} (${opts.members.length}人)`,
-    head: {
-      text: headText,
-      bgcolor: externalCount > 0 ? '#D97706' : '#2563EB',
-      tcolor: '#FFFFFF'
-    },
-    body: {
-      title: isCreate
-        ? `请求创建群聊「${safeGroupName}」`
-        : `请求向「${safeGroupName}」拉入 ${opts.members.length} 名成员`,
-      content: lines.join('\n')
-    },
-    action: [
-      {
-        text: confirmText,
-        name: 'group_approve_confirm',
-        value: encodeCardAction({
-          a: 'group_approve',
-          rid: opts.approvalId,
-          opt: 'approve'
-        }),
-        color: '#FFFFFF',
-        bgcolor: '#10B981',
-        bordercolor: '#10B981'
-      },
-      {
-        text: '拒绝',
-        name: 'group_approve_reject',
-        value: encodeCardAction({
-          a: 'group_approve',
-          rid: opts.approvalId,
-          opt: 'reject'
-        }),
-        color: '#FFFFFF',
-        bgcolor: '#EF4444',
-        bordercolor: '#EF4444'
-      }
-    ],
-    footer: [
-      {
-        text: `仅 Admin 可审批 · ${ttlMin} 分钟内有效 · ID: ${opts.approvalId}`,
         ts: nowSec()
       }
     ]

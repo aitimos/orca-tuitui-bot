@@ -6,11 +6,7 @@ import type {
   TuituiMessageData
 } from '@qihoo/tuitui-bot-sdk'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type {
-  AccessRole,
-  InteractiveCardActionPayload,
-  PluginSettings
-} from '../shared/types.js'
+import type { AccessRole, PluginSettings } from '../shared/types.js'
 import {
   makeDeclineRateLimitKey,
   parseAccessList,
@@ -81,11 +77,6 @@ export interface CommandRouterOptions {
   pairingManager: PairingManager
   tuituiManager: TuituiManager
   botBridge: OrcaBotBridge
-  onGroupApprovalAction?: (
-    payload: InteractiveCardActionPayload,
-    actor: { account: string; name?: string; role: AccessRole },
-    callbackContext?: { toTarget?: ToTarget; messageId?: string }
-  ) => Promise<{ ok: boolean; error?: string }>
   onStateChanged?: () => void | Promise<void>
 }
 
@@ -141,7 +132,6 @@ export class CommandRouter {
   private readonly pairingManager: PairingManager
   private readonly tuituiManager: TuituiManager
   private readonly botBridge: OrcaBotBridge
-  private readonly onGroupApprovalAction?: CommandRouterOptions['onGroupApprovalAction']
   private readonly onStateChanged?: () => void | Promise<void>
   /** Per-(groupId, botName) watermark so consecutive @bot turns inject ONLY incremental new messages. */
   private readonly groupContextWatermarks = new Map<string, GroupContextWatermark>()
@@ -153,7 +143,6 @@ export class CommandRouter {
     this.pairingManager = options.pairingManager
     this.tuituiManager = options.tuituiManager
     this.botBridge = options.botBridge
-    this.onGroupApprovalAction = options.onGroupApprovalAction
     this.onStateChanged = options.onStateChanged
   }
 
@@ -1109,22 +1098,6 @@ export class CommandRouter {
       return
     }
 
-    // 1b. Group Management Approval Card (`group_approve`, Admin-only, never wakes any Bot)
-    // GroupApprovalManager itself records structured audit logs for all decisions and denials.
-    if (payload.a === 'group_approve') {
-      if (!this.onGroupApprovalAction) return
-      await this.onGroupApprovalAction(
-        payload,
-        {
-          account: senderAccount,
-          name: senderName,
-          role: decision.allowed ? decision.role : 'denied'
-        },
-        { toTarget, messageId: cardMsgId }
-      )
-      return
-    }
-
     // Non-owner group members and unauthorized users may NEVER click cards
     if (!decision.allowed || !this.accessControl.canPerform(decision.role, 'card_action')) {
       await this.configStore
@@ -1233,7 +1206,7 @@ export class CommandRouter {
     try {
       // Request raw records (without compactForAgent) so `msgid` and exact `timestamp`
       // are preserved for exact incremental delta filtering.
-      const fetchLimit = Math.min(50, Math.max(limit + 5, limit))
+      const fetchLimit = Math.min(100, Math.max(limit + 5, limit))
       const res = await client.im.getHistory(target, { limit: fetchLimit })
       const records = res as {
         msgs?: RecentHistoryItem[]

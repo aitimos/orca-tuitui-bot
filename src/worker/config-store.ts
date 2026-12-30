@@ -306,16 +306,11 @@ export class ConfigStore {
         'allowOwnerInUnlistedGroups',
         DEFAULT_PLUGIN_SETTINGS.allowOwnerInUnlistedGroups
       ),
-      allowGroupManagement: readBoolean(
-        raw,
-        'allowGroupManagement',
-        DEFAULT_PLUGIN_SETTINGS.allowGroupManagement
-      ),
       recentGroupContextLimit: clampInt(
         raw.recentGroupContextLimit,
         DEFAULT_PLUGIN_SETTINGS.recentGroupContextLimit,
         0,
-        50
+        100
       ),
       botRequestTimeoutSec: clampInt(
         raw.botRequestTimeoutSec,
@@ -1204,7 +1199,6 @@ export class ConfigStore {
       accessMode: settings.accessMode,
       groupReplyMode: settings.groupReplyMode,
       allowOwnerInUnlistedGroups: settings.allowOwnerInUnlistedGroups,
-      allowGroupManagement: settings.allowGroupManagement,
       adminCount: adminList.length,
       allowedAccountCount: allowedAccountList.length,
       allowedGroupCount: allowedGroupList.length,
