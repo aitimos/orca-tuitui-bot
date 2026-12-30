@@ -457,10 +457,10 @@ export function buildMessagePrompt(opts: BuildMessagePromptOptions): BuiltPrompt
       historyLines.push(ts ? `- [${ts}] ${sender}: ${compactBody}` : `- ${sender}: ${compactBody}`)
     }
     if (historyLines.length > 0) {
-      const groupTitle = opts.conversationLabel
-        ? `Recent Group Messages (${opts.conversationLabel}):`
-        : 'Recent Group Messages:'
-      refSections.push(`${groupTitle}\n${historyLines.join('\n')}`)
+      const heading =
+        opts.conversationKind === 'direct' ? 'Recent Direct Messages' : 'Recent Group Messages'
+      const title = opts.conversationLabel ? `${heading} (${opts.conversationLabel}):` : `${heading}:`
+      refSections.push(`${title}\n${historyLines.join('\n')}`)
     }
   }
 

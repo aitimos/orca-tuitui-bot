@@ -822,8 +822,10 @@ describe('CommandRouter (v0.2.0 Pure Bot Bridge)', () => {
     }
   })
 
-  test('injects incremental group context delta only (no duplicate history across turns) and handles Tuitui interactive callback format', async () => {
-    const env = createFakeEnvironment({ settings: { recentGroupContextLimit: 10 } })
+  test('injects sliding-window chat history across consecutive turns (group + DM + unlisted group) and handles Tuitui interactive callback format', async () => {
+    const env = createFakeEnvironment({
+      settings: { recentGroupContextLimit: 4, allowOwnerInUnlistedGroups: true }
+    })
     await env.connectMock()
     await env.seedBotRoute('ReleaseBot', 'https://orca.local/hooks/release')
 
@@ -850,7 +852,7 @@ describe('CommandRouter (v0.2.0 Pure Bot Bridge)', () => {
     assert.ok(prompt1.includes('old-msg-1'))
     assert.ok(prompt1.includes('old-msg-2'))
 
-    // Turn 2: 2 new messages arrived -> injects ONLY delta-msg-3 & delta-msg-4 (NOT old-msg-1/2!)
+    // Turn 2: consecutive turn still receives prior turn context + new messages up to sliding limit (4)
     historyMsgs = [
       ...historyMsgs,
       { msgid: 'h3', timestamp: '1700000004', user_account: 'bob', user_name: 'Bob', data: { msg_type: 'text', text: 'delta-msg-3' } },
@@ -867,15 +869,17 @@ describe('CommandRouter (v0.2.0 Pure Bot Bridge)', () => {
       data: { msg_type: 'text', msgid: 'turn2', at_me: true, text: '@OrcaBot second question' }
     } as TuituiEventBody)
     const prompt2 = String(env.webhookRequests[1].body.text)
+    // Window size is 4 before turn2 -> keeps [h2, turn1, h3, h4] and drops h1
     assert.equal(prompt2.includes('old-msg-1'), false)
-    assert.equal(prompt2.includes('old-msg-2'), false)
+    assert.ok(prompt2.includes('old-msg-2'))
+    assert.ok(prompt2.includes('first question'))
     assert.ok(prompt2.includes('delta-msg-3'))
     assert.ok(prompt2.includes('delta-msg-4'))
 
-    // Turn 3: 0 intervening messages -> ZERO history block injected
+    // Turn 3: 0 intervening messages -> STILL gets the sliding window including turn2!
     historyMsgs = [
       ...historyMsgs,
-      { msgid: 'turn3', timestamp: '1700000007', user_account: 'alice', user_name: 'Alice', data: { msg_type: 'text', text: '@OrcaBot third question' } }
+      { msgid: 'turn3', timestamp: '1700000007', user_account: 'alice', user_name: 'Alice', data: { msg_type: 'text', text: '@OrcaBot 方案 b' } }
     ]
     await env.router.handleEvent({
       event: 'group_chat',
@@ -884,10 +888,47 @@ describe('CommandRouter (v0.2.0 Pure Bot Bridge)', () => {
       user_account: 'alice',
       user_name: 'Alice',
       timestamp: '1700000007',
-      data: { msg_type: 'text', msgid: 'turn3', at_me: true, text: '@OrcaBot third question' }
+      data: { msg_type: 'text', msgid: 'turn3', at_me: true, text: '@OrcaBot 方案 b' }
     } as TuituiEventBody)
     const prompt3 = String(env.webhookRequests[2].body.text)
-    assert.equal(prompt3.includes('[REFERENCE_CONTEXT'), false)
+    assert.ok(prompt3.includes('[REFERENCE_CONTEXT'))
+    assert.ok(prompt3.includes('second question'))
+    assert.ok(prompt3.includes('delta-msg-4'))
+
+    // Direct chat (DM) ALSO injects recent direct messages
+    historyMsgs = [
+      { msgid: 'dm_h1', timestamp: '1700000010', user_account: 'alice', user_name: 'Alice', data: { msg_type: 'text', text: 'dm-prev-context' } },
+      { msgid: 'dm_cur', timestamp: '1700000011', user_account: 'alice', user_name: 'Alice', data: { msg_type: 'text', text: 'dm-follow-up' } }
+    ]
+    await env.router.handleEvent({
+      event: 'single_chat',
+      user_account: 'alice',
+      user_name: 'Alice',
+      timestamp: '1700000011',
+      data: { msg_type: 'text', msgid: 'dm_cur', text: 'dm-follow-up' }
+    } as TuituiEventBody)
+    const dmPrompt = String(env.webhookRequests[3].body.text)
+    assert.ok(dmPrompt.includes('Recent Direct Messages'))
+    assert.ok(dmPrompt.includes('dm-prev-context'))
+    assert.equal(dmPrompt.includes('dm-follow-up\n[/REFERENCE_CONTEXT]'), false)
+
+    // Unlisted group @bot by Admin ALSO injects recent group history
+    historyMsgs = [
+      { msgid: 'unl_h1', timestamp: '1700000020', user_account: 'bob', user_name: 'Bob', data: { msg_type: 'text', text: 'unlisted-group-context' } },
+      { msgid: 'unl_cur', timestamp: '1700000021', user_account: 'alice', user_name: 'Alice', data: { msg_type: 'text', text: '@OrcaBot summarize' } }
+    ]
+    await env.router.handleEvent({
+      event: 'group_chat',
+      group_id: 'grp_unlisted_99',
+      group_name: 'Temp Group',
+      user_account: 'alice',
+      user_name: 'Alice',
+      timestamp: '1700000021',
+      data: { msg_type: 'text', msgid: 'unl_cur', at_me: true, text: '@OrcaBot summarize' }
+    } as TuituiEventBody)
+    const unlPrompt = String(env.webhookRequests[4].body.text)
+    assert.ok(unlPrompt.includes('Recent Group Messages'))
+    assert.ok(unlPrompt.includes('unlisted-group-context'))
 
     // Tuitui native `event: "interactive"` with `conversation.targeted` + `user.account`
     const groupConvKey = String(env.webhookRequests[0].body.conversation_key)

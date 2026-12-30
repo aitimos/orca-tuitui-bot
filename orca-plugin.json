@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "tuitui-bot",
   "name": "Tuitui Bot (Unofficial)",
-  "version": "0.2.10",
+  "version": "0.2.11",
   "description": "Unofficial community plugin bridging Tuitui (推推) with Orca Bots over persistent WebSocket plus a built-in local Tuitui MCP server. Not affiliated with or endorsed by Qihoo 360 or Tuitui. No workspace or terminal access required.",
   "author": {
     "name": "aitimos",
@@ -190,8 +190,8 @@
       {
         "key": "recentGroupContextLimit",
         "type": "integer",
-        "title": "Incremental Group Context Limit",
-        "description": "Maximum number of new (delta) group messages injected into [REFERENCE_CONTEXT] since the previous @bot turn (default 50; 0 to disable). Older history remains searchable on demand via MCP.",
+        "title": "Recent Chat Context Limit",
+        "description": "Maximum number of recent chat messages (DM and group, since the last /clear) injected into [REFERENCE_CONTEXT] on each turn (default 50; 0 to disable). Older history remains searchable on demand via MCP.",
         "default": 50,
         "minimum": 0,
         "maximum": 100

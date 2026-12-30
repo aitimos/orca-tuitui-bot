@@ -47,8 +47,6 @@ interface GroupContextWatermark {
   lastTimestampMs?: number
 }
 
-const MAX_GROUP_WATERMARKS = 500
-
 function parseTimestampMs(raw: unknown): number | undefined {
   if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
     return raw < 1e12 ? raw * 1000 : raw
@@ -101,30 +99,6 @@ function formatError(err: unknown, secrets: readonly string[]): string {
 
 type DispatchEmojiOutcome = 'pending' | 'done' | 'cancelled'
 
-function selectEffectiveGroupWatermark(
-  memWatermark: GroupContextWatermark | undefined,
-  persistedWatermark: GroupContextWatermark | undefined,
-  annotated: readonly { msgid?: string; tsMs?: number }[]
-): GroupContextWatermark | undefined {
-  if (!memWatermark) return persistedWatermark
-  if (!persistedWatermark) return memWatermark
-
-  const memTs = memWatermark.lastTimestampMs ?? 0
-  const persistedTs = persistedWatermark.lastTimestampMs ?? 0
-  if (persistedTs > memTs) return persistedWatermark
-  if (memTs > persistedTs) return memWatermark
-
-  // Equal timestamps: if both message IDs appear in the fetched history window, pick the later one.
-  if (memWatermark.lastMsgId && persistedWatermark.lastMsgId) {
-    const memIdx = annotated.findIndex((a) => a.msgid === memWatermark.lastMsgId)
-    const persistedIdx = annotated.findIndex((a) => a.msgid === persistedWatermark.lastMsgId)
-    if (memIdx >= 0 && persistedIdx >= 0) {
-      return persistedIdx > memIdx ? persistedWatermark : memWatermark
-    }
-  }
-  return memWatermark
-}
-
 export class CommandRouter {
   private readonly orca: Pick<OrcaWorkerApi, 'settings' | 'log'>
   private readonly configStore: ConfigStore
@@ -133,8 +107,6 @@ export class CommandRouter {
   private readonly tuituiManager: TuituiManager
   private readonly botBridge: OrcaBotBridge
   private readonly onStateChanged?: () => void | Promise<void>
-  /** Per-(groupId, botName) watermark so consecutive @bot turns inject ONLY incremental new messages. */
-  private readonly groupContextWatermarks = new Map<string, GroupContextWatermark>()
 
   constructor(options: CommandRouterOptions) {
     this.orca = options.orca
@@ -161,7 +133,7 @@ export class CommandRouter {
   }
 
   dispose(): void {
-    this.groupContextWatermarks.clear()
+    // No in-memory timers or caches to clear
   }
 
   // ---------------------------------------------------------------------------
@@ -658,19 +630,6 @@ export class CommandRouter {
       clearedAt,
       ...(clearMsgId ? { clearMsgId } : {})
     })
-
-    if (ctx.kind === 'group') {
-      const prefix = `${ctx.targetId}::`
-      const nextWatermark: GroupContextWatermark = {
-        ...(clearMsgId ? { lastMsgId: clearMsgId } : {}),
-        lastTimestampMs: clearedAt
-      }
-      for (const key of this.groupContextWatermarks.keys()) {
-        if (key.startsWith(prefix)) {
-          this.groupContextWatermarks.set(key, nextWatermark)
-        }
-      }
-    }
   }
 
   private async cmdCancel(ctx: MessageContext, arg: string): Promise<void> {
@@ -871,7 +830,7 @@ export class CommandRouter {
     const contextState = await this.configStore
       .getContextState(ctx.kind, ctx.targetId)
       .catch(() => undefined)
-    const persistedWatermark: GroupContextWatermark | undefined = contextState
+    const persistedClearWatermark: GroupContextWatermark | undefined = contextState
       ? {
           ...(contextState.clearMsgId ? { lastMsgId: contextState.clearMsgId } : {}),
           lastTimestampMs: contextState.clearedAt
@@ -882,19 +841,13 @@ export class CommandRouter {
         ? contextState.clearedAt
         : undefined
 
-    const watermarkKey =
-      ctx.kind === 'group' && !ctx.unlistedGroup
-        ? `${ctx.targetId}::${botName.trim().toLowerCase()}`
-        : undefined
-    const historyDelta =
-      watermarkKey && ctx.settings.recentGroupContextLimit > 0
-        ? await this.fetchIncrementalGroupHistorySafe(
-            watermarkKey,
+    const recentMessages =
+      ctx.settings.recentGroupContextLimit > 0
+        ? await this.fetchRecentChatHistorySafe(
             ctx.toTarget,
             ctx.settings.recentGroupContextLimit,
             ctx.messageId,
-            ctx.eventTimestampMs,
-            persistedWatermark
+            persistedClearWatermark
           )
         : undefined
 
@@ -906,7 +859,7 @@ export class CommandRouter {
       role: ctx.role,
       conversationKind: ctx.kind,
       conversationLabel: ctx.conversationLabel,
-      recentGroupMessages: historyDelta?.items,
+      recentGroupMessages: recentMessages,
       contextResetAt: pendingResetAt,
       dynamicSecrets: ctx.dynamicSecrets
     })
@@ -936,10 +889,7 @@ export class CommandRouter {
       return 'done'
     }
 
-    // Advance the per-group incremental watermark and consume the one-time reset banner ONLY after dispatch succeeds
-    if (watermarkKey && historyDelta?.nextWatermark) {
-      this.rememberGroupWatermark(watermarkKey, historyDelta.nextWatermark)
-    }
+    // Consume the one-time reset banner ONLY after dispatch succeeds
     if (pendingResetAt !== undefined) {
       await this.configStore
         .consumeContextResetNotice(ctx.kind, ctx.targetId, pendingResetAt)
@@ -1177,35 +1127,18 @@ export class CommandRouter {
   // Helpers
   // ---------------------------------------------------------------------------
 
-  private rememberGroupWatermark(key: string, watermark: GroupContextWatermark): void {
-    this.groupContextWatermarks.set(key, watermark)
-    if (this.groupContextWatermarks.size > MAX_GROUP_WATERMARKS) {
-      const oldest = this.groupContextWatermarks.keys().next().value
-      if (oldest) this.groupContextWatermarks.delete(oldest)
-    }
-  }
-
-  private async fetchIncrementalGroupHistorySafe(
-    watermarkKey: string,
+  private async fetchRecentChatHistorySafe(
     target: ToTarget,
     limit: number,
     currentMessageId?: string,
-    currentTimestampMs?: number,
-    persistedWatermark?: GroupContextWatermark
-  ): Promise<{ items: RecentHistoryItem[]; nextWatermark?: GroupContextWatermark }> {
+    clearWatermark?: GroupContextWatermark
+  ): Promise<RecentHistoryItem[]> {
     const client = this.tuituiManager.getClient()
-    const fallbackWatermark: GroupContextWatermark | undefined =
-      currentMessageId || currentTimestampMs
-        ? {
-            ...(currentMessageId ? { lastMsgId: currentMessageId } : {}),
-            ...(currentTimestampMs ? { lastTimestampMs: currentTimestampMs } : {})
-          }
-        : undefined
-    if (!client) return { items: [], nextWatermark: fallbackWatermark }
+    if (!client) return []
 
     try {
       // Request raw records (without compactForAgent) so `msgid` and exact `timestamp`
-      // are preserved for exact incremental delta filtering.
+      // are preserved for accurate chronological ordering and `/clear` boundary filtering.
       const fetchLimit = Math.min(100, Math.max(limit + 5, limit))
       const res = await client.im.getHistory(target, { limit: fetchLimit })
       const records = res as {
@@ -1254,68 +1187,40 @@ export class CommandRouter {
         })
       }
 
-      const prevWatermark = selectEffectiveGroupWatermark(
-        this.groupContextWatermarks.get(watermarkKey),
-        persistedWatermark,
-        annotated
-      )
-      let delta = annotated
+      // Only slice at an explicit `/clear` boundary; otherwise always provide the
+      // full sliding window of the most recent `limit` messages so stateless
+      // `--runs-in new` sessions retain full conversational continuity.
+      let filtered = annotated
 
-      if (prevWatermark) {
+      if (clearWatermark) {
         let slicedById = false
-        if (prevWatermark.lastMsgId) {
-          const prevIdx = annotated.findIndex((a) => a.msgid === prevWatermark.lastMsgId)
+        if (clearWatermark.lastMsgId) {
+          const prevIdx = annotated.findIndex((a) => a.msgid === clearWatermark.lastMsgId)
           if (prevIdx >= 0) {
-            delta = annotated.slice(prevIdx + 1)
+            filtered = annotated.slice(prevIdx + 1)
             slicedById = true
           }
         }
-        if (!slicedById && prevWatermark.lastTimestampMs !== undefined) {
-          delta = annotated.filter(
-            (a) => a.tsMs !== undefined && a.tsMs > prevWatermark.lastTimestampMs!
+        if (!slicedById && clearWatermark.lastTimestampMs !== undefined) {
+          filtered = annotated.filter(
+            (a) => a.tsMs !== undefined && a.tsMs > clearWatermark.lastTimestampMs!
           )
         }
       }
 
       // Exclude the current triggering message itself (and anything newer than it)
       if (currentMessageId) {
-        const curIdx = delta.findIndex((a) => a.msgid === currentMessageId)
+        const curIdx = filtered.findIndex((a) => a.msgid === currentMessageId)
         if (curIdx >= 0) {
-          delta = delta.slice(0, curIdx)
+          filtered = filtered.slice(0, curIdx)
         } else {
-          delta = delta.filter((a) => a.msgid !== currentMessageId)
+          filtered = filtered.filter((a) => a.msgid !== currentMessageId)
         }
       }
 
-      const capped = delta.slice(-limit).map((a) => a.item)
-
-      // Compute next watermark anchored at the current triggering message (or newest seen)
-      const currentEntry = currentMessageId
-        ? annotated.find((a) => a.msgid === currentMessageId)
-        : undefined
-      const newestEntry = annotated[annotated.length - 1]
-      const nextMsgId =
-        currentMessageId ?? newestEntry?.msgid ?? prevWatermark?.lastMsgId
-      const tsCandidates = [
-        currentEntry?.tsMs,
-        currentTimestampMs,
-        newestEntry?.tsMs,
-        prevWatermark?.lastTimestampMs
-      ].filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
-      const nextTimestampMs = tsCandidates.length > 0 ? Math.max(...tsCandidates) : undefined
-
-      return {
-        items: capped,
-        nextWatermark:
-          nextMsgId || nextTimestampMs !== undefined
-            ? {
-                ...(nextMsgId ? { lastMsgId: nextMsgId } : {}),
-                ...(nextTimestampMs !== undefined ? { lastTimestampMs: nextTimestampMs } : {})
-              }
-            : prevWatermark
-      }
+      return filtered.slice(-limit).map((a) => a.item)
     } catch {
-      return { items: [], nextWatermark: fallbackWatermark }
+      return []
     }
   }
 

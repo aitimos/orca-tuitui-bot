@@ -6461,7 +6461,7 @@ var init_dist = __esm({
 });
 
 // src/shared/types.ts
-var PLUGIN_VERSION = "0.2.10";
+var PLUGIN_VERSION = "0.2.11";
 var DEFAULT_PLUGIN_SETTINGS = {
   appId: "",
   apiBaseUrl: "https://app.tuitui.cn/robot",
@@ -7784,8 +7784,9 @@ ${mediaLines.join("\n")}`);
       historyLines.push(ts ? `- [${ts}] ${sender}: ${compactBody}` : `- ${sender}: ${compactBody}`);
     }
     if (historyLines.length > 0) {
-      const groupTitle = opts.conversationLabel ? `Recent Group Messages (${opts.conversationLabel}):` : "Recent Group Messages:";
-      refSections.push(`${groupTitle}
+      const heading = opts.conversationKind === "direct" ? "Recent Direct Messages" : "Recent Group Messages";
+      const title = opts.conversationLabel ? `${heading} (${opts.conversationLabel}):` : `${heading}:`;
+      refSections.push(`${title}
 ${historyLines.join("\n")}`);
     }
   }
@@ -10760,7 +10761,6 @@ function normalizeAuditLog(raw) {
 }
 
 // src/worker/command-router.ts
-var MAX_GROUP_WATERMARKS = 500;
 function parseTimestampMs(raw) {
   if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
     return raw < 1e12 ? raw * 1e3 : raw;
@@ -10797,22 +10797,6 @@ function formatError(err, secrets) {
   const raw = err instanceof Error ? err.message || err.name : String(err);
   return truncateText(redactSecrets(raw, secrets), 300, "head").text;
 }
-function selectEffectiveGroupWatermark(memWatermark, persistedWatermark, annotated) {
-  if (!memWatermark) return persistedWatermark;
-  if (!persistedWatermark) return memWatermark;
-  const memTs = memWatermark.lastTimestampMs ?? 0;
-  const persistedTs = persistedWatermark.lastTimestampMs ?? 0;
-  if (persistedTs > memTs) return persistedWatermark;
-  if (memTs > persistedTs) return memWatermark;
-  if (memWatermark.lastMsgId && persistedWatermark.lastMsgId) {
-    const memIdx = annotated.findIndex((a) => a.msgid === memWatermark.lastMsgId);
-    const persistedIdx = annotated.findIndex((a) => a.msgid === persistedWatermark.lastMsgId);
-    if (memIdx >= 0 && persistedIdx >= 0) {
-      return persistedIdx > memIdx ? persistedWatermark : memWatermark;
-    }
-  }
-  return memWatermark;
-}
 var CommandRouter = class {
   orca;
   configStore;
@@ -10821,8 +10805,6 @@ var CommandRouter = class {
   tuituiManager;
   botBridge;
   onStateChanged;
-  /** Per-(groupId, botName) watermark so consecutive @bot turns inject ONLY incremental new messages. */
-  groupContextWatermarks = /* @__PURE__ */ new Map();
   constructor(options) {
     this.orca = options.orca;
     this.configStore = options.configStore;
@@ -10846,7 +10828,6 @@ var CommandRouter = class {
     }
   }
   dispose() {
-    this.groupContextWatermarks.clear();
   }
   // ---------------------------------------------------------------------------
   // Inbound Chat Handling (`single_chat` / `group_chat`)
@@ -11248,18 +11229,6 @@ var CommandRouter = class {
       clearedAt,
       ...clearMsgId ? { clearMsgId } : {}
     });
-    if (ctx.kind === "group") {
-      const prefix = `${ctx.targetId}::`;
-      const nextWatermark = {
-        ...clearMsgId ? { lastMsgId: clearMsgId } : {},
-        lastTimestampMs: clearedAt
-      };
-      for (const key of this.groupContextWatermarks.keys()) {
-        if (key.startsWith(prefix)) {
-          this.groupContextWatermarks.set(key, nextWatermark);
-        }
-      }
-    }
   }
   async cmdCancel(ctx, arg) {
     const originPrefix = ctx.ownerDmSilent ? `\u{1F512} **[\u79C1\u5BC6\u56DE\u6267 \xB7 \u6765\u81EA ${ctx.conversationLabel}]**
@@ -11431,19 +11400,16 @@ ${disclaimer}`;
   }
   async dispatchPromptToBot(ctx, botName, promptBody) {
     const contextState = await this.configStore.getContextState(ctx.kind, ctx.targetId).catch(() => void 0);
-    const persistedWatermark = contextState ? {
+    const persistedClearWatermark = contextState ? {
       ...contextState.clearMsgId ? { lastMsgId: contextState.clearMsgId } : {},
       lastTimestampMs: contextState.clearedAt
     } : void 0;
     const pendingResetAt = ctx.role !== "group_member" && contextState?.resetNoticePending ? contextState.clearedAt : void 0;
-    const watermarkKey = ctx.kind === "group" && !ctx.unlistedGroup ? `${ctx.targetId}::${botName.trim().toLowerCase()}` : void 0;
-    const historyDelta = watermarkKey && ctx.settings.recentGroupContextLimit > 0 ? await this.fetchIncrementalGroupHistorySafe(
-      watermarkKey,
+    const recentMessages = ctx.settings.recentGroupContextLimit > 0 ? await this.fetchRecentChatHistorySafe(
       ctx.toTarget,
       ctx.settings.recentGroupContextLimit,
       ctx.messageId,
-      ctx.eventTimestampMs,
-      persistedWatermark
+      persistedClearWatermark
     ) : void 0;
     const built = buildMessagePrompt({
       data: ctx.data,
@@ -11453,7 +11419,7 @@ ${disclaimer}`;
       role: ctx.role,
       conversationKind: ctx.kind,
       conversationLabel: ctx.conversationLabel,
-      recentGroupMessages: historyDelta?.items,
+      recentGroupMessages: recentMessages,
       contextResetAt: pendingResetAt,
       dynamicSecrets: ctx.dynamicSecrets
     });
@@ -11479,9 +11445,6 @@ ${disclaimer}`;
         ctx.ownerDmSilent ? void 0 : ctx.messageId
       );
       return "done";
-    }
-    if (watermarkKey && historyDelta?.nextWatermark) {
-      this.rememberGroupWatermark(watermarkKey, historyDelta.nextWatermark);
     }
     if (pendingResetAt !== void 0) {
       await this.configStore.consumeContextResetNotice(ctx.kind, ctx.targetId, pendingResetAt).catch(() => {
@@ -11654,20 +11617,9 @@ ${disclaimer}`;
   // ---------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------
-  rememberGroupWatermark(key, watermark) {
-    this.groupContextWatermarks.set(key, watermark);
-    if (this.groupContextWatermarks.size > MAX_GROUP_WATERMARKS) {
-      const oldest = this.groupContextWatermarks.keys().next().value;
-      if (oldest) this.groupContextWatermarks.delete(oldest);
-    }
-  }
-  async fetchIncrementalGroupHistorySafe(watermarkKey, target, limit, currentMessageId, currentTimestampMs, persistedWatermark) {
+  async fetchRecentChatHistorySafe(target, limit, currentMessageId, clearWatermark) {
     const client = this.tuituiManager.getClient();
-    const fallbackWatermark = currentMessageId || currentTimestampMs ? {
-      ...currentMessageId ? { lastMsgId: currentMessageId } : {},
-      ...currentTimestampMs ? { lastTimestampMs: currentTimestampMs } : {}
-    } : void 0;
-    if (!client) return { items: [], nextWatermark: fallbackWatermark };
+    if (!client) return [];
     try {
       const fetchLimit = Math.min(100, Math.max(limit + 5, limit));
       const res = await client.im.getHistory(target, { limit: fetchLimit });
@@ -11688,55 +11640,33 @@ ${disclaimer}`;
           return a.idx - b.idx;
         });
       }
-      const prevWatermark = selectEffectiveGroupWatermark(
-        this.groupContextWatermarks.get(watermarkKey),
-        persistedWatermark,
-        annotated
-      );
-      let delta = annotated;
-      if (prevWatermark) {
+      let filtered = annotated;
+      if (clearWatermark) {
         let slicedById = false;
-        if (prevWatermark.lastMsgId) {
-          const prevIdx = annotated.findIndex((a) => a.msgid === prevWatermark.lastMsgId);
+        if (clearWatermark.lastMsgId) {
+          const prevIdx = annotated.findIndex((a) => a.msgid === clearWatermark.lastMsgId);
           if (prevIdx >= 0) {
-            delta = annotated.slice(prevIdx + 1);
+            filtered = annotated.slice(prevIdx + 1);
             slicedById = true;
           }
         }
-        if (!slicedById && prevWatermark.lastTimestampMs !== void 0) {
-          delta = annotated.filter(
-            (a) => a.tsMs !== void 0 && a.tsMs > prevWatermark.lastTimestampMs
+        if (!slicedById && clearWatermark.lastTimestampMs !== void 0) {
+          filtered = annotated.filter(
+            (a) => a.tsMs !== void 0 && a.tsMs > clearWatermark.lastTimestampMs
           );
         }
       }
       if (currentMessageId) {
-        const curIdx = delta.findIndex((a) => a.msgid === currentMessageId);
+        const curIdx = filtered.findIndex((a) => a.msgid === currentMessageId);
         if (curIdx >= 0) {
-          delta = delta.slice(0, curIdx);
+          filtered = filtered.slice(0, curIdx);
         } else {
-          delta = delta.filter((a) => a.msgid !== currentMessageId);
+          filtered = filtered.filter((a) => a.msgid !== currentMessageId);
         }
       }
-      const capped = delta.slice(-limit).map((a) => a.item);
-      const currentEntry = currentMessageId ? annotated.find((a) => a.msgid === currentMessageId) : void 0;
-      const newestEntry = annotated[annotated.length - 1];
-      const nextMsgId = currentMessageId ?? newestEntry?.msgid ?? prevWatermark?.lastMsgId;
-      const tsCandidates = [
-        currentEntry?.tsMs,
-        currentTimestampMs,
-        newestEntry?.tsMs,
-        prevWatermark?.lastTimestampMs
-      ].filter((v) => typeof v === "number" && Number.isFinite(v));
-      const nextTimestampMs = tsCandidates.length > 0 ? Math.max(...tsCandidates) : void 0;
-      return {
-        items: capped,
-        nextWatermark: nextMsgId || nextTimestampMs !== void 0 ? {
-          ...nextMsgId ? { lastMsgId: nextMsgId } : {},
-          ...nextTimestampMs !== void 0 ? { lastTimestampMs: nextTimestampMs } : {}
-        } : prevWatermark
-      };
+      return filtered.slice(-limit).map((a) => a.item);
     } catch {
-      return { items: [], nextWatermark: fallbackWatermark };
+      return [];
     }
   }
   async sendReply(target, text, referenceMessageId) {
